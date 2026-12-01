@@ -3,7 +3,7 @@
 # GOLD, the scores (step 4). GPU. A step whose output exists is skipped or continued.
 #
 #   INPUT, OUT, MODE, WORKERS, MATCH_ARGS   as in match.sh
-#   GOLD, REFERENCE, SCORE_ARGS             as in evaluate.sh (GOLD=$INPUT for a labeled split of the dataset)
+#   GOLD, REFERENCE, EXCLUDE_EQUAL_TO, SCORE_ARGS   as in evaluate.sh (GOLD=$INPUT for a labeled split of the dataset)
 #   ROR_VERSION, RECORDS, RETRIEVER, ...    as in lib.sh
 source "$(dirname "$0")/lib.sh"
 here=$(dirname "$0")

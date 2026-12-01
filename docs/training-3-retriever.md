@@ -36,16 +36,18 @@ The commands use the dataset (in the folder `dataset`). They also use this shell
 U=dataset/data/affiliations_unseen_institutions
 ```
 
-The `--eval` options name the evaluation splits. `build` writes their strings as queries, and leaves out training strings that are equal to them.
+The `--eval` options name the validation splits to search. `--exclude-texts` names additional splits (such as test splits) whose strings are excluded from training without writing them into `queries.jsonl.gz`. Omit `--held-out` (and `--strict`) to train a full-institution production model on all labeled institutions.
 
 1. Make the data for the first retriever:
 
    ```
    uv run python -m ror_set_point.training.retriever.build --records dataset/data/ror_records \
        --teacher dataset/data/teacher_judgments/train.jsonl --labelled $U/train.jsonl \
-       --held-out $U/held_out_records.jsonl \
-       --eval unseen_validation $U/validation.jsonl --eval unseen_test $U/test.jsonl \
+       --held-out $U/held_out_records.jsonl --strict \
+       --eval unseen_validation $U/validation.jsonl \
        --eval affiliations_validation dataset/data/affiliations/validation.jsonl \
+       --exclude-texts $U/test.jsonl dataset/data/affiliations/test.jsonl \
+           dataset/data/datacite/test.jsonl dataset/data/openalex_sample/test.jsonl \
        --out retriever_data_first
    ```
 
@@ -86,11 +88,15 @@ The `--eval` options name the evaluation splits. `build` writes their strings as
    uv run python -m ror_set_point.training.retriever.build --records dataset/data/ror_records \
        --teacher dataset/data/teacher_judgments/train.jsonl --labelled $U/train.jsonl \
        --held-out $U/held_out_records.jsonl \
-       --eval unseen_validation $U/validation.jsonl --eval unseen_test $U/test.jsonl \
+       --eval unseen_validation $U/validation.jsonl \
        --eval affiliations_validation dataset/data/affiliations/validation.jsonl \
+       --exclude-texts $U/test.jsonl dataset/data/affiliations/test.jsonl \
+           dataset/data/datacite/test.jsonl dataset/data/openalex_sample/test.jsonl \
        --synthetic dataset/data/synthetic_non_latin/train.jsonl --synthetic-negatives mined.jsonl.gz --strict \
        --out retriever_data
    ```
+
+   With `--strict`, held-out records are excluded from synthetic positives only (never from negatives, so held-out records are not shielded relative to other zero-positive records). `--labelled` accepts one or more labeled splits and resolves withdrawn ROR IDs automatically.
 
 6. Train the second retriever. The script then searches every query of the data folder and writes the top 64 records of each to `retriever/topk.jsonl.gz`. Phase 4 reads this file.
 

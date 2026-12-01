@@ -39,11 +39,12 @@ Exact match is the main measure. The works of an institution come from the answe
 
 ## Rules
 
-- Do not train on a validation or test split.
-- Make all choices on the validation splits. Score the test splits one time, at the end.
-- Before you score, remove each evaluation string that is equal, after normalization, to a training string. Use `--exclude-equal-to` with the training files. `teacher_judgments` and `synthetic_non_latin` can contain such strings.
+- Do not train on a validation or test split. Exclude all validation and test splits from training via `--exclude-texts` in the build steps.
+- Make all choices (retriever, set model, mention mask, teacher, calibration) on the validation splits only. Score the test splits one time, at the end.
+- When scoring against older models or runs that did not strip a test split at build time, pass `--exclude-equal-to` with all training files. `score.py` applies that exclusion to `--record-group`, `--paired` and `--bootstrap`.
 - The per-source configs hold the same strings as `affiliations`. Do not combine them with `affiliations`.
 - `affiliations_unseen_institutions` uses the same strings as `affiliations` train and `openalex_sample` train. A model that trained on those two splits saw the held-out institutions. For such a model, do not use `affiliations_unseen_institutions`.
+- On `affiliations_unseen_institutions`, every `known` link comes from a multi-organization string (because non-NIL strings only enter the split by naming a held-out record), whereas `new` and held-out links include single-organization strings. Do not treat `R known` vs `R new` on this split as an equal comparison; use `--record-group held_out.txt` (both micro and macro recall) or stratify by string cardinality in `errors.py`.
 
 ## Score answer files
 
@@ -58,14 +59,15 @@ uv run python -m ror_set_point.evaluation.score --gold $U/test.jsonl --records d
 
 | Option | Effect |
 |---|---|
-| `--system NAME FILE` | One system. Give the option once for each system |
-| `--train FILE` | Adds the columns for known and new records |
-| `--exclude-equal-to FILE ...` | Adds a block without the strings that are equal to a string of these files (fields `text`, `s` or `q`) |
+| `--system NAME FILE` | One system. Give the option once for each system. Missing or extra ids are reported as warnings |
+| `--train FILE ...` | Adds the columns for known and new records (resolves withdrawn ids; reads `{ror_ids}`, `{judgments}` with `p >= 0.5`, retriever `{pos_all}`/`{pos}` and set-model `{c, y}` with `y >= 0.5`). For held-out models, pass `$U/train.jsonl` or the post-exclusion build files (`retriever_data/train.jsonl.gz` or `set_data/stage1.jsonl.gz` `set_data/stage2.jsonl.gz`), not the raw unfiltered teacher/synthetic files |
+| `--exclude-equal-to FILE ...` | Adds a block without the strings equal to a string of these files (fields `text`, `s` or `q`), and applies the exclusion to `--record-group`, `--paired` and `--bootstrap` |
+| `--drop-unresolved-gold` | Drops gold rows that have a label with no active or inactive successor, instead of dropping only the label |
 | `--group-field FIELD` | Adds a block for each value of the field, for example `source` in `affiliations` |
 | `--paired` | Compares each pair of systems with the exact McNemar test. It gives the strings that only A or only B gets right, the discordance psi, the minimum detectable effect (MDE; alpha 0.05, power 0.8) and the p-value |
-| `--bootstrap N` | 95% percentile intervals for exact match, precision and recall, from N resamples of strings |
+| `--bootstrap N` | 95% percentile intervals for exact match, precision and recall: both string-level and institution-cluster (connected components of shared gold records), plus paired cluster intervals for B - A when `--paired` is set |
 | `--watch ROR_ID` | Gives the recall of one record apart |
-| `--record-group NAME FILE` | Adds a table with the recall of the links to a group of records, and the exact match of the strings that name one of them |
+| `--record-group NAME FILE` | Adds a table with micro recall, macro recall across records, and exact match for the records in the group |
 
 The output is Markdown.
 
@@ -77,7 +79,7 @@ uv run python -m ror_set_point.evaluation.recall --gold $U/test.jsonl --records 
     --candidates retriever retriever/topk.jsonl.gz --set unseen_test --lexical
 ```
 
-`--candidates` reads ranked lists (`{id, ids}`) or the candidate rows of `match candidates` (`{id, candidates}`). A file with several sets, for example the `topk.jsonl.gz` of a training run, needs `--set`. For ranked lists, the script gives the recall at each cut in `--ks`. With `--lexical`, it also gives the lexical top 10, and each ranked list's top 32 with the lexical top 10 added.
+`--candidates` reads ranked lists (`{id, ids}`) or the candidate rows of `match candidates` (`{id, candidates}`), resolving withdrawn ROR IDs. A file with several sets, for example the `topk.jsonl.gz` of a training run, needs `--set`. For ranked lists, the script gives the recall at each cut in `--ks`. With `--lexical`, it also gives the lexical top 10, and each ranked list's top 32 with the lexical top 10 added, cut at `--cap` (default 42). `--exclude-equal-to` drops gold strings equal to a training string, and `--train` accepts multiple files (including teacher and synthetic files).
 
 ## Classify the errors
 
@@ -190,7 +192,7 @@ The validation split holds the 272 strings that name CNRS. The recall of their l
 
 ### Use of the test splits
 
-No model, setting or training-data rule comes from the scores on a test split. The `affiliations_unseen_institutions` and `affiliations` test splits are a pass-or-fail check for the retriever, the set model, the mention mask and the teacher. A change must not make the scores on them significantly worse. `openalex_sample` test and `datacite` also have scores for information only, in addition to the final scores.
+For the released numbers above, the `affiliations_unseen_institutions` and `affiliations` test splits were used as a pass-or-fail check for the retriever, the set model, the mention mask and the teacher, and `openalex_sample` test and `datacite` also had scores for information only. For all future runs, keep test splits out of `--eval` (pass them to `--exclude-texts` only), make every modeling decision on the validation splits, and score test splits once after changes freeze.
 
 ### Notes
 

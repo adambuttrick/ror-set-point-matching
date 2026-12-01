@@ -3,10 +3,10 @@
 #
 #   jobs/submit.sh STEP [OPTIONS OF hf jobs run]
 #
-# STEP is ror_data, index, match, evaluate, pipeline, verify or relabel (a script in jobs/). The options go to hf jobs run,
+# STEP is ror_data, index, match, evaluate, pipeline, verify, relabel or train (a script in jobs/). The options go to hf jobs run,
 # for example --flavor h200 --timeout 2h --detach -e INPUT=... . This script adds:
 #
-#   -v <a copy of the code>:/code          src, jobs, pyproject.toml, uv.lock, README.md and .python-version
+#   -v <a copy of the code>:/code          src, jobs, tests, pyproject.toml, uv.lock, README.md and .python-version
 #   -v hf://buckets/$BUCKET:/bucket        the outputs (read and write)
 #   -v hf://datasets/$DATASET:/dataset     the dataset (read only)
 #   --secrets HF_TOKEN                     the models and the dataset are private
@@ -30,7 +30,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 code=$stage/ror-set-point-matching
 mkdir "$code"
-tar -C "$root" --exclude __pycache__ -cf - src jobs pyproject.toml uv.lock README.md .python-version | tar -C "$code" -xf -
+tar -C "$root" --exclude __pycache__ -cf - src jobs tests pyproject.toml uv.lock README.md .python-version | tar -C "$code" -xf -
 
 submit() {  # NAME [OPTIONS OF hf jobs run]
     local name=$1

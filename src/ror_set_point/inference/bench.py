@@ -18,6 +18,7 @@ TFLOP/s counts the useful work: the encoder's matrix products on the real tokens
 import argparse
 import json
 import os
+import statistics
 import time
 
 import numpy as np
@@ -48,21 +49,21 @@ def sync(device):
 
 
 def timed(fn, device, repeat):
-    """The result of fn and its best time over repeat runs."""
-    best, out = float("inf"), None
+    """The result of fn, its median time and its best time over repeat runs."""
+    times, out = [], None
     for _ in range(repeat):
         sync(device)
         t = time.perf_counter()
         out = fn()
         sync(device)
-        best = min(best, time.perf_counter() - t)
-    return out, best
+        times.append(time.perf_counter() - t)
+    return out, statistics.median(times), min(times)
 
 
-def report(name, n, seconds, flops, peak):
+def report(name, n, seconds, best_seconds, flops, peak):
     tf = flops / seconds / 1e12
-    row = {"run": name, "strings": n, "seconds": round(seconds, 3), "strings_per_second": round(n / seconds, 1),
-           "tflops": round(tf, 1), "of_peak": round(tf / peak, 3)}
+    row = {"run": name, "strings": n, "seconds": round(seconds, 3), "best_seconds": round(best_seconds, 3),
+           "strings_per_second": round(n / seconds, 1), "tflops": round(tf, 1), "of_peak": round(tf / peak, 3)}
     print(json.dumps(row), flush=True)
     return row
 
@@ -95,10 +96,12 @@ def main():
     ap.add_argument("--compile", default="on", help="on, off or both (a comma list)")
     ap.add_argument("--reference", action="store_true", help="also run and compare the reference way")
     ap.add_argument("--warmup", type=int, default=512)
-    ap.add_argument("--repeat", type=int, default=3, help="timed runs of each setting; the best is reported")
+    ap.add_argument("--repeat", type=int, default=3, help="timed runs of each setting; the median (and best) are reported")
     ap.add_argument("--peak-tflops", type=float, default=989.0)
     ap.add_argument("--out", help="write the results here as JSON")
     a = ap.parse_args()
+    if a.repeat < 1:
+        ap.error("--repeat must be at least 1")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
 
     rows = list(read_jsonl(a.input, a.limit))
@@ -128,13 +131,13 @@ def main():
         for bt in (int(x) for x in a.batch_tokens.split(",")):
             if dev.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(dev)
-            z, s = timed(lambda: m.scores(items, a.batch_size, bt), dev, a.repeat)
-            row = report(f"{name} tokens {bt}" if m.packed else f"{name} batch {a.batch_size}", len(items), s,
-                         flops, a.peak_tflops)
+            z, med, best = timed(lambda: m.scores(items, a.batch_size, bt), dev, a.repeat)
+            run_name = f"{name} tokens {bt}" if m.packed else f"{name} batch {a.batch_size}"
+            row = report(run_name, len(items), med, best, flops, a.peak_tflops)
             if dev.type == "cuda":
                 row["peak_memory_gb"] = round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 1)
             out["runs"].append(row)
-            z_of[name] = z
+            z_of[run_name] = z
             if not m.packed:
                 break
         cfg = m.cfg
@@ -150,8 +153,8 @@ def main():
         packer = Packer(AutoTokenizer.from_pretrained(path), texts, cfg["string_max_tokens"],
                         cfg["card_max_tokens"], cfg["max_tokens"])
         scores(ref, packer, items[:64], dev, a.batch_size)
-        zr, s = timed(lambda: scores(ref, packer, items, dev, a.batch_size), dev, 1)
-        out["runs"].append(report(f"reference batch {a.batch_size}", len(items), s, flops, a.peak_tflops))
+        zr, med, best = timed(lambda: scores(ref, packer, items, dev, a.batch_size), dev, a.repeat)
+        out["runs"].append(report(f"reference batch {a.batch_size}", len(items), med, best, flops, a.peak_tflops))
         out["agreement"] = {}
         for name, z in z_of.items():
             cal = cfg["calibration"]

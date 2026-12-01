@@ -45,10 +45,10 @@ The exclusion rule of phase 1 removes each teacher string that gives a held-out 
 
 A string mentions a record when it contains one of these:
 
-- A name, label or alias of the record, after normalization, as a full phrase. The name must have 6 or more characters.
+- A name, label or alias of the record, after normalization. For space-delimited scripts, it must occur as a full phrase of 6 or more characters; for space-free scripts (Han, kana, Hangul, Thai, Lao, Khmer, Burmese), it matches as a substring of 3 or more characters.
 - An acronym of the record as a whole word, with the same case. The acronym must have 3 or more characters.
 
-Only names and acronyms of exactly one record count. Thus a generic name, for example "Ministry of Health", is not a mention. A name that is a part of the name of a gold record in the same string is not a mention. For example, "Universidade Federal do Rio Grande do Norte" does not mention "Universidade Federal do Rio Grande".
+Only names and acronyms of exactly one record count. Thus a generic name, for example "Ministry of Health", is not a mention. A name occurrence inside a matched span of a gold record's name (for example "Universidade Federal do Rio Grande" in "Universidade Federal do Rio Grande do Norte") is not a mention, while a separate occurrence outside that span still counts. The mask applies to stage 1 rows only (stage 2 rows are human-labeled and stay unmasked, and `--strict` never masks held-out records separately from other zero-positive records).
 
 | Rows | Rows with a candidate out of the loss | Candidates out of the loss |
 |---|---:|---:|
@@ -68,12 +68,14 @@ The commands use the folders of phases 1 to 3 and `U=dataset/data/affiliations_u
        --retrieved retriever/topk.jsonl.gz --teacher dataset/data/teacher_judgments/train.jsonl \
        --labelled $U/train.jsonl --synthetic dataset/data/synthetic_non_latin/train.jsonl \
        --held-out $U/held_out_records.jsonl \
-       --eval unseen_validation $U/validation.jsonl --eval unseen_test $U/test.jsonl \
-       --eval affiliations_validation dataset/data/affiliations/validation.jsonl --strict --mask-mentions \
-       --out set_data -v
+       --eval unseen_validation $U/validation.jsonl \
+       --eval affiliations_validation dataset/data/affiliations/validation.jsonl \
+       --exclude-texts $U/test.jsonl dataset/data/affiliations/test.jsonl \
+           dataset/data/datacite/test.jsonl dataset/data/openalex_sample/test.jsonl \
+       --strict --mask-mentions --out set_data -v
    ```
 
-   With the dataset and `search/topk.jsonl.gz` of the released retriever, this step makes the `training_data/` folder of the released set model, byte for byte. The `--eval` options must be the same as in phase 3, because `--retrieved` holds the search results of those queries. `--strict` leaves out the synthetic strings that name a held-out record, as in phase 3. Then no training row of the two models has a held-out record as a positive. But stage 1 can give a held-out record a target below 0.5 (see [phase 1](training-1-data.md#strings-that-training-does-not-use)). `--mask-mentions` adds the mention mask.
+   Pass only validation splits to `--eval` and pass all test splits to `--exclude-texts` so no test strings leak into training and training runs do not score test splits. The `--eval` options must match phase 3 because `--retrieved` holds those search results. `--strict` leaves out synthetic strings that name a held-out record. Omit `--held-out` and `--strict` (and pass one or more splits to `--labelled`) to train a full-institution production model on all labeled institutions. `--mask-mentions` masks unlabelled mentions of zero-positive records in stage 1 (stage 2 is human-labeled and stays unmasked). Stage 2 folds hash the normalized string so duplicate strings never cross folds, and when any gold label is force-inserted, the raw un-inserted candidate list (`c_raw`, `y_raw`, `missed`) is saved so out-of-fold calibration and OOF metrics reflect the exact raw candidate lists.
 
 2. Do a smoke test:
 
@@ -116,7 +118,7 @@ The training script does these steps in sequence:
 | Loss | Binary cross-entropy against the targets, over the real candidates that the mention mask keeps |
 | Stage 1 | 1 epoch (19,215 steps) at learning rate 2e-5 |
 | Stage 2 | 2 epochs at learning rate 1e-5, from the stage 1 weights. The final run has 2,056 steps |
-| Folds | 5, by the sha256 of the fold seed (20261022) and the string id |
+| Folds | 5, by the sha256 of the fold seed (20261022) and the normalized string |
 | Batch | 16 strings |
 | Optimizer | AdamW, weight decay 0.01 |
 | Schedule | Linear warm-up for 5% of the steps, then linear decay |
