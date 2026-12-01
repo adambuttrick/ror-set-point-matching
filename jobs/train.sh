@@ -37,12 +37,22 @@ case "$MODE" in
 esac
 
 U=$DATASET_DIR/affiliations_unseen_institutions
-TEST_SPLITS=(
-    "$U/test.jsonl"
-    "$DATASET_DIR/affiliations/test.jsonl"
-    "$DATASET_DIR/datacite/test.jsonl"
-    "$DATASET_DIR/openalex_sample/test.jsonl"
-)
+if [ "$MODE" = full ]; then
+    # affiliations_unseen_institutions/test.jsonl is carved out of affiliations/train + openalex_sample/train,
+    # and MODE=full is never evaluated on affiliations_unseen_institutions.
+    TEST_SPLITS=(
+        "$DATASET_DIR/affiliations/test.jsonl"
+        "$DATASET_DIR/datacite/test.jsonl"
+        "$DATASET_DIR/openalex_sample/test.jsonl"
+    )
+else
+    TEST_SPLITS=(
+        "$U/test.jsonl"
+        "$DATASET_DIR/affiliations/test.jsonl"
+        "$DATASET_DIR/datacite/test.jsonl"
+        "$DATASET_DIR/openalex_sample/test.jsonl"
+    )
+fi
 need "$TRAIN_RECORDS" "$DATASET_DIR/teacher_judgments/train.jsonl" "$DATASET_DIR/synthetic_non_latin/train.jsonl" \
     "$DATASET_DIR/affiliations/validation.jsonl" "$U/train.jsonl" "$U/validation.jsonl" "$U/held_out_records.jsonl" \
     "${TEST_SPLITS[@]}"
