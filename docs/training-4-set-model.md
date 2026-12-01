@@ -21,17 +21,19 @@ The model reads the candidates together. Thus it can learn rules that compare ca
 
 ## Training data
 
+The table gives the rows of the released set model (all labeled institutions, with all validation and test strings excluded).
+
 | Stage | Source | Strings | Candidates | Targets |
 |---|---|---:|---|---|
-| 1 | `teacher_judgments` train, without the strings that the exclusion rule removes | 176,551 | The retriever's top 32, then the records that the teacher judged and that are not in it (positives first), to a maximum of 42 | The teacher's p. 0 for records with no judgment |
-| 1 | `synthetic_non_latin`, without the strings that name a held-out record | 130,882 | The retriever's top 32 | 1 for the labels, 0 for other records |
-| 2 | `affiliations_unseen_institutions` train | 16,448 | The retriever's top 32 and the lexical top 10 | 1 for the labels, 0 for other records |
+| 1 | `teacher_judgments` train, without strings equal to an evaluation or test string | 195,892 | The retriever's top 32, then the records that the teacher judged and that are not in it (positives first), to a maximum of 42 | The teacher's p. 0 for records with no judgment |
+| 1 | `synthetic_non_latin` train | 133,749 | The retriever's top 32 | 1 for the labels, 0 for other records |
+| 2 | `affiliations` train and `openalex_sample` train | 20,170 | The retriever's top 32 and the lexical top 10 | 1 for the labels, 0 for other records |
 
-- A label that is not among the candidates replaces a random candidate that is not a label (340 times).
-- Labeled and synthetic strings that are equal to an evaluation string are not used (4 of each).
+- A label that is not among the candidates replaces a random candidate that is not a label (437 times). For stage 2 rows where this occurs, the build step also saves the raw candidate list without insertion (`c_raw`, `y_raw`, `missed`), so out-of-fold calibration scores the real candidate list.
+- Training strings that are equal, after normalization, to a validation or test string are not used (126 teacher, 217 labeled and 8 synthetic).
 - The retriever trained on these strings. Thus their candidate lists hold the labels more often than the lists of new strings. The replacement of missing labels makes sure that each label is a candidate in training.
-- The evaluation rows (`eval.jsonl.gz`) have the evaluation strings and their candidates, with no labels.
-- The training rows that have a candidate out of the loss have a field `m`: 1 for a candidate in the loss, 0 for a candidate out of the loss.
+- The evaluation rows (`eval.jsonl.gz`) have the validation strings and their candidates, with no labels.
+- The stage 1 rows that have a candidate out of the loss have a field `m`: 1 for a candidate in the loss, 0 for a candidate out of the loss.
 
 ## The mention mask
 
@@ -52,10 +54,10 @@ Only names and acronyms of exactly one record count. Thus a generic name, for ex
 
 | Rows | Rows with a candidate out of the loss | Candidates out of the loss |
 |---|---:|---:|
-| Stage 1 | 10,346 | 10,819 |
-| Stage 2 | 1,025 | 1,096 |
+| Stage 1 (released model) | 10,120 | 10,442 |
+| Stage 2 (released model) | 0 | 0 |
 
-The 11,915 candidates are on 2,256 records. 200 of these records are held-out records. The other 2,056 records also have no positive in training, so for the model they are new institutions too. The mask does not change the candidates whose record is a positive in a training row.
+In the released model, these 10,442 candidates are on 1,946 records. In the held-out evaluation run (`--held-out` and `--strict`), the mask removes 10,900 candidates in 10,415 stage 1 rows across 2,115 records. The mask does not change any candidate whose record is a positive in a training row.
 
 ## Procedure
 
@@ -116,8 +118,8 @@ The training script does these steps in sequence:
 | Setting | Value |
 |---|---|
 | Loss | Binary cross-entropy against the targets, over the real candidates that the mention mask keeps |
-| Stage 1 | 1 epoch (19,215 steps) at learning rate 2e-5 |
-| Stage 2 | 2 epochs at learning rate 1e-5, from the stage 1 weights. The final run has 2,056 steps |
+| Stage 1 | 1 epoch (20,603 steps) at learning rate 2e-5 |
+| Stage 2 | 2 epochs at learning rate 1e-5, from the stage 1 weights. The final run has 2,522 steps |
 | Folds | 5, by the sha256 of the fold seed (20261022) and the normalized string |
 | Batch | 16 strings |
 | Optimizer | AdamW, weight decay 0.01 |
@@ -127,50 +129,46 @@ The training script does these steps in sequence:
 | Seed | 1363 |
 | Threshold | 0.5 |
 
-The calibration of the released model is a = 0.781 and b = -0.250. The fit used 620,717 out-of-fold candidates. On the out-of-fold answers, precision is 95.2, recall 94.3 and exact match 90.8.
+The calibration of the released model is a = 0.8189 and b = -0.1010. The fit used 762,445 unmasked out-of-fold candidates (83 missed gold links). On the out-of-fold answers, precision is 95.5, recall 94.1 and exact match 90.7.
 
-On the out-of-fold candidates, p agrees with the frequency of correct candidates. For example, the candidates with p from 0.35 to 0.5 have a mean p of 0.42, and 46% of them are correct. On the `affiliations` validation split, a new fit gives a = 0.832 and b = 0.143.
+On the out-of-fold candidates, p agrees with the frequency of correct candidates. For example, candidates with p from 0.35 to 0.5 have a mean p of 0.420, and 44.8% of them are correct. On the `affiliations` validation split, a new fit gives a = 0.830 and b = -0.233, and exact match is 92.8 at threshold 0.5, 92.7 at 0.4, 91.8 at 0.3 and 92.4 at 0.6.
 
-On the `affiliations_unseen_institutions` validation split, p from 0.05 to 0.5 is lower than the frequency of correct candidates. For example, 52% of the candidates with p from 0.2 to 0.35 are correct. This split is not a measure of calibration. It contains every labeled string that names a held-out record. Thus a candidate that is a held-out record is correct more frequently in this split than in other strings. In this split, 40% of these candidates are correct, and on the `affiliations` validation split 7.2%. When only this share changes, b moves by the change in its log-odds (2.2). A new fit on these candidates gives b = 3.59 on this split and b = 1.39 on the `affiliations` validation split, a difference of 2.19.
+For the held-out evaluation run (`--held-out` and `--strict`), calibration is a = 0.8097 and b = -0.0847 across 614,672 out-of-fold candidates (28 missed gold links), with out-of-fold precision 95.3, recall 94.6 and exact match 91.2.
 
-On the `affiliations` validation split, the difference for held-out records is smaller. Of the 28 candidates that are held-out records and have p from 0.05 to 0.5, 17 are correct. For the other records with no positive in training, p is equal to or higher than the frequency of correct candidates. On this split, exact match is 91.7 at the threshold 0.5, 92.1 at 0.4 and 91.6 at 0.3. Another order of the candidates changes exact match on this split by up to 0.7 points ([evaluation.md](evaluation.md#notes)).
-
-The values come from `oof.jsonl.gz` and `probabilities.jsonl.gz` in the repository of the released model.
+The values for the released model come from `evaluation/oof.jsonl.gz` and `evaluation/probabilities.jsonl.gz` in its repository.
 
 ## Hardware and time
 
-The released model trained on 1 × NVIDIA H200 in 2.8 hours. The training script answers 126 strings each second on that GPU, in padded batches. At inference, with packed batches and flash-attention, it answers 741 strings each second ([inference.md](inference.md#the-set-model-on-a-cuda-gpu)).
+The released model trained on 1 × NVIDIA H200 in 3.3 hours (11,963 s). The training script answers 141 strings each second on that GPU, in padded batches. At inference, with packed batches and flash-attention, it answers 674 strings each second on `openalex_sample` test ([inference.md](inference.md#the-set-model-on-a-cuda-gpu)).
 
 ## Evaluation
 
-Exact match, precision and recall in percent. The answers on the test split come from `match run` on one NVIDIA H200. The answers on the validation splits come from the training run.
+Exact match, precision and recall in percent. The answers on the test splits come from `match run` on one NVIDIA H200. The answers on the validation splits come from the training run.
 
 | Split | Strings | System | Exact match | Precision | Recall |
 |---|---:|---|---:|---:|---:|
-| `affiliations_unseen_institutions` test | 1,957 | v3.0.0, local | 77.0 | 95.9 | 80.0 |
-|  |  | Baseline | 79.2 | 93.6 | 85.1 |
-|  |  | This model | 85.0 | 95.8 | 88.0 |
-| `affiliations_unseen_institutions` validation | 1,914 | v3.0.0, local | 62.7 | 96.5 | 67.7 |
-|  |  | Baseline | 75.0 | 94.8 | 84.8 |
-|  |  | This model | 79.9 | 97.2 | 86.4 |
-| `affiliations` validation | 1,947 | v3.0.0, local | 80.1 | 93.5 | 79.6 |
-|  |  | Baseline | 85.7 | 94.7 | 87.4 |
-|  |  | This model | 91.7 | 96.7 | 92.6 |
+| `affiliations` test | 1,947 | Baseline, all | 86.1 | 96.1 | 88.1 |
+|  |  | Released model | 92.8 | 96.3 | 95.0 |
+| `affiliations` validation | 1,947 | Baseline, unseen split | 85.7 | 94.7 | 87.4 |
+|  |  | Released model | 92.8 | 96.0 | 95.0 |
+| `affiliations_unseen_institutions` test | 1,957 | Baseline, unseen split | 79.2 | 93.6 | 85.1 |
+|  |  | Held-out run | 85.2 | 95.4 | 88.1 |
+| `affiliations_unseen_institutions` validation | 1,914 | Baseline, unseen split | 75.0 | 94.8 | 84.8 |
+|  |  | Held-out run | 81.1 | 96.8 | 87.3 |
 
-Recall of the links to the 1,255 held-out institutions is 86.3 for the baseline and 89.8 for this model on the test split (1,755 links). On the validation split (1,844 links), it is 84.9 and 84.8.
+On the 1,255 held-out institutions, recall is 90.2 micro (89.9 macro) for the held-out run against 86.3 micro (84.8 macro) for the baseline on the test split (1,755 links). On the validation split (1,844 links), recall is 87.6 micro (89.2 macro) against 84.9 for the baseline.
 
-The baseline ([ror-set-point-pair-scorer-baseline](https://huggingface.co/adambuttrick/ror-set-point-pair-scorer-baseline)) trained on the same labeled strings. The validation split of `affiliations_unseen_institutions` contains all 272 links to CNRS.
+[evaluation.md](evaluation.md) gives the results on `datacite` and `openalex_sample`.
 
-[evaluation.md](evaluation.md) gives the results on the other test splits.
-
-Each set-model repository holds the training folder (`training_data/`), which `train` reads as it is. It also holds the outputs of the training run in `evaluation/`: `calibration.json`, `oof.jsonl.gz`, `probabilities.jsonl.gz`, and the answers on the validation sets in `predictions/<set>.jsonl`. The answers on the four test splits, from `match run`, are in `predictions/<set>.jsonl` too. The repository of the released model also holds the candidates of these answers (`evaluation/candidates/<set>.jsonl.gz`).
+The released set-model repository holds the training folder (`training_data/`), which `train` reads as it is. It also holds the outputs of the training run in `evaluation/`: `calibration.json`, `oof.jsonl.gz`, `probabilities.jsonl.gz`, and the answers on `affiliations_validation` in `predictions/`. The answers on `affiliations_test`, `datacite_test` and `openalex_sample_test`, from `match run`, are in `evaluation/predictions/<set>.jsonl`, and their candidates are in `evaluation/candidates/<set>.jsonl.gz`.
 
 ## Variants
 
 | Variant | Options | Parameters | Training time | Strings each second (padded, in training) |
 |---|---|---:|---|---:|
-| Released (mmBERT-base, with the mask) | Rows built with `--mask-mentions` | 307M | 2.8 hours | 126 |
-| Jev teacher ([ror-set-point-set-model-mmbert-base-openalex-jev-distill](https://huggingface.co/adambuttrick/ror-set-point-set-model-mmbert-base-openalex-jev-distill)) | Rows built with `--mask-mentions` from Jev's judgments and the search results of the Jev retriever (see below) | 307M | 2.8 hours | 128 |
+| Released (mmBERT-base, with the mask) | All labeled institutions, stage 1 `--mask-mentions` | 307M | 3.3 hours | 141 |
+| Held-out run (mmBERT-base, with the mask) | `--held-out`, `--strict`, stage 1 `--mask-mentions` | 307M | 2.9 hours | 123 |
+| Jev teacher ([ror-set-point-set-model-mmbert-base-openalex-jev-distill](https://huggingface.co/adambuttrick/ror-set-point-set-model-mmbert-base-openalex-jev-distill)) | Earlier held-out run from Jev's judgments and the search results of the Jev retriever (see below) | 307M | 2.8 hours | 128 |
 
 All times are on 1 × NVIDIA H200.
 

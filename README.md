@@ -53,7 +53,7 @@ The lexical index finds records whose names or acronyms are in the string. Its c
 
 The lexical index finds exact names and acronyms that the retriever can miss. The retriever finds records whose names are not in the string, for example a translated or short name.
 
-The candidate list starts with the 32 records of the retriever. The matcher then adds the lexical records that are not already in the list. It puts the list in a random order that depends only on the string. The set model trained on candidates in a random order. Thus the order does not tell it which method found a record. The set model can select only candidates. On the four test splits, the candidate list holds 97.7% to 99.8% of the correct links.
+The candidate list starts with the 32 records of the retriever. The matcher then adds the lexical records that are not already in the list. It puts the list in a random order that depends only on the string. The set model trained on candidates in a random order. Thus the order does not tell it which method found a record. The set model can select only candidates. On the test splits, the candidate list holds 97.7% to 99.9% of the correct links.
 
 ### Stage 2: select the records
 
@@ -98,38 +98,38 @@ The table compares these systems:
 
 - "v3.0.0, local" is openalex-affiliation-matcher v3.0.0 as anyone can run it: lexical and dense candidates, the pair scorer and the chooser. It does not have the two generators that need OpenAlex services, or the teacher. Its own benchmark figures are higher, because they come from the production answers and use other labels. It trained on some strings of `affiliations_unseen_institutions`, so its row there is not a measure of new institutions.
 - "Baseline" uses the design of v3.0.0: the same candidate generators, a pair scorer and a chooser ([ror-set-point-pair-scorer-baseline](https://huggingface.co/adambuttrick/ror-set-point-pair-scorer-baseline)). Its pair scorer starts from the pair scorer of v3.0.0 and also trains on teacher pairs. On `affiliations_unseen_institutions`, the baseline trained on the train split of that config. On the other splits, it trained on the labeled strings of all institutions.
-- "ror-set-point" is ROR set point matching with the released retriever and set model. Its answers come from `match run`.
+- "ror-set-point" is ROR set point matching with the released retriever and set model. They trained on all labeled institutions (`affiliations` train and `openalex_sample` train), with all validation and test strings excluded. On `affiliations_unseen_institutions`, the row gives a separate held-out run trained by the same procedure without the 1,255 held-out institutions. All answers come from `match run`.
 
 | Test split | Strings | System | Exact match | Precision | Recall |
 |---|---:|---|---:|---:|---:|
 | `affiliations` | 1,947 | v3.0.0, local | 78.4 | 94.3 | 79.0 |
 |  |  | Baseline | 86.1 | 96.1 | 88.1 |
-|  |  | ror-set-point | 91.5 | 96.8 | 93.2 |
+|  |  | ror-set-point | 92.8 | 96.3 | 95.0 |
 | `affiliations_crossref` | 447 | v3.0.0, local | 85.9 | 96.7 | 88.6 |
 |  |  | Baseline | 91.7 | 97.9 | 93.9 |
-|  |  | ror-set-point | 94.0 | 98.3 | 95.5 |
+|  |  | ror-set-point | 95.1 | 97.8 | 97.4 |
 | `affiliations_openalex` | 751 | v3.0.0, local | 79.6 | 94.9 | 81.7 |
 |  |  | Baseline | 87.5 | 96.4 | 90.3 |
-|  |  | ror-set-point | 91.5 | 97.2 | 93.9 |
+|  |  | ror-set-point | 93.1 | 97.0 | 95.3 |
 | `affiliations_openalex_non_latin` | 749 | v3.0.0, local | 72.6 | 91.0 | 68.3 |
 |  |  | Baseline | 81.4 | 94.0 | 80.8 |
-|  |  | ror-set-point | 90.1 | 95.2 | 90.6 |
+|  |  | ror-set-point | 91.2 | 94.4 | 92.9 |
 | `affiliations_unseen_institutions` | 1,957 | v3.0.0, local | 77.0 | 95.9 | 80.0 |
 |  |  | Baseline | 79.2 | 93.6 | 85.1 |
-|  |  | ror-set-point | 85.0 | 95.8 | 88.0 |
+|  |  | ror-set-point (held-out run) | 85.2 | 95.4 | 88.1 |
 | `datacite` | 3,000 | v3.0.0, local | 92.4 | 97.7 | 93.2 |
 |  |  | Baseline | 91.9 | 95.1 | 95.6 |
-|  |  | ror-set-point | 93.3 | 98.1 | 94.5 |
+|  |  | ror-set-point | 94.1 | 97.8 | 95.4 |
 | `openalex_sample`, sample v1 | 20,000 | v3.0.0, local | 81.6 | 95.3 | 83.2 |
 |  |  | Baseline | 86.9 | 95.6 | 90.0 |
-|  |  | ror-set-point | 90.3 | 96.4 | 92.4 |
+|  |  | ror-set-point | 91.2 | 96.1 | 93.8 |
 | `openalex_sample`, sample v2 | 20,000 | v3.0.0, local | 82.6 | 94.9 | 84.2 |
 |  |  | Baseline | 88.0 | 95.2 | 91.5 |
-|  |  | ror-set-point | 91.3 | 96.1 | 94.0 |
+|  |  | ror-set-point | 91.6 | 95.6 | 95.0 |
 
-- On the 1,755 links of `affiliations_unseen_institutions` test to held-out institutions, recall is 89.8 for ror-set-point and 86.3 for the baseline. On the validation split, recall is 84.8 and 84.9. The cause is CNRS: ror-set-point misses 36% of its links, often when a string names it only with its acronym. Without the CNRS strings, recall is 88.3 and 83.5. No training row of the released models has a held-out institution as a positive.
-- On `affiliations` test, ror-set-point is right on 157 strings where the baseline is wrong. It is wrong on 52 strings where the baseline is right (exact McNemar p = 2 × 10⁻¹³). On `affiliations_unseen_institutions` test, the counts are 179 and 64 (p = 9 × 10⁻¹⁴).
-- No model, setting or training-data rule comes from the scores on a test split. The `affiliations_unseen_institutions` and `affiliations` test splits are a pass-or-fail check for the retriever, the set model, the mention mask and the teacher. A change must not make the scores on them significantly worse. `openalex_sample` test and `datacite` also have scores for information only, in addition to the final scores.
+- On the 1,755 links of `affiliations_unseen_institutions` test to held-out institutions, recall of the held-out run is 90.2 micro (89.9 macro) against 86.3 micro (84.8 macro) for the baseline. On the validation split, recall is 87.6 micro (89.2 macro) against 84.9 for the baseline. On CNRS strings, recall is 84.6 (230 of 272 links). Without the CNRS strings, recall is 88.1 against 83.5. No training row of the held-out run has a held-out institution as a positive.
+- On `affiliations` test, ror-set-point is right on 174 strings where the baseline is wrong. It is wrong on 44 strings where the baseline is right (exact McNemar p = 1.8 × 10⁻¹⁹; 95% institution-cluster bootstrap difference +5.2 to +8.2 points). On `affiliations_unseen_institutions` test, the counts for the held-out run are 193 and 74 (p = 2 × 10⁻¹³; cluster difference +3.6 to +8.3 points).
+- No training string of the released models or of the held-out run is equal, after normalization, to a string of a validation or test split. All model choices come from the validation splits, and each test split was scored one time after training finished.
 
 [docs/evaluation.md](docs/evaluation.md) gives more results and the procedure.
 
@@ -211,7 +211,7 @@ Training has four phases. Each phase reads the output of the phases before it. T
 | 1. Data | [docs/training-1-data.md](docs/training-1-data.md) | The records folder, `affiliations_unseen_institutions`, `teacher_judgments` | CPU, a few minutes. The teacher: 32 jobs on 1 × NVIDIA H200 each, about 50 GPU hours |
 | 2. Synthetic strings | [docs/training-2-synthetic.md](docs/training-2-synthetic.md) | `synthetic_non_latin` | 816 calls to a language model, about 3.5 hours |
 | 3. Retriever | [docs/training-3-retriever.md](docs/training-3-retriever.md) | The retriever, and its top 64 records for each string | 1 × NVIDIA H200, 30 minutes |
-| 4. Set model | [docs/training-4-set-model.md](docs/training-4-set-model.md) | The set model and its calibration | 1 × NVIDIA H200, 2.8 hours |
+| 4. Set model | [docs/training-4-set-model.md](docs/training-4-set-model.md) | The set model and its calibration | 1 × NVIDIA H200, 3.3 hours |
 
 ## Evaluation
 
