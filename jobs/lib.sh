@@ -31,12 +31,13 @@ py() { PYTHONPATH="$CODE/src" python3 "$@"; }
 # The project's environment (torch, and flash-attn on a GPU) in $WORK/code/.venv. After it, $PY is its Python.
 setup_env() {
     if [ -n "${PY:-}" ]; then return; fi
-    local extra=()
+    local extra=() dev_flag=(--no-dev)
     if [ "$(gpus)" -gt 0 ]; then extra=(--extra gpu); fi
+    if [ "${WITH_DEV:-0}" = 1 ]; then dev_flag=(); fi
     rm -rf "$WORK/code"
     cp -r "$CODE" "$WORK/code"
-    log "uv sync --locked --no-dev ${extra[*]}"
-    (cd "$WORK/code" && uv sync --locked --no-dev "${extra[@]}" --quiet)
+    log "uv sync --locked ${dev_flag[*]} ${extra[*]}"
+    (cd "$WORK/code" && uv sync --locked "${dev_flag[@]}" "${extra[@]}" --quiet)
     PY=$WORK/code/.venv/bin/python
     export PY
     if [ "${#extra[@]}" -gt 0 ]; then

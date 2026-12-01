@@ -11,7 +11,7 @@ from ror_set_point.inference.set_model import (Packer, SetModel, calibrate, pack
                                                token_batches)
 from ror_set_point.training.set_model import build
 from ror_set_point.training.set_model.build import mask_mentions, mention_test
-from ror_set_point.training.set_model.train import targets
+from ror_set_point.training.set_model.train import fit_platt, oof_inputs, targets
 
 
 class CharTokenizer:
@@ -151,7 +151,15 @@ RECORDS = [ror(1, "Centre National de la Recherche Scientifique", ["CNRS"]), ror
 
 
 def test_a_mention_is_a_name_or_acronym_of_one_record():
-    m = mention_test(RECORDS)
+    m = mention_test(RECORDS + [
+        ror(9, "Peking University", aliases=["北京大学"]),
+        ror(10, "Tsinghua University", aliases=["清华大学"]),
+        ror(11, "Beijing Tsinghua Changgung Hospital", aliases=["清华大学附属北京清华长庚医院"]),
+        ror(12, "Seoul National University", aliases=["서울대학교"]),
+        ror(13, "KAIST", acronyms=["KAIST"]),
+        ror(14, "Chulalongkorn University", aliases=["จุฬาลงกรณ์มหาวิทยาลัย"]),
+        ror(15, "Mixed Alias Org", aliases=["it東京"]),
+    ])
     assert m("UMR 8000, CNRS, Paris", "r1")
     assert not m("UMR 8000, cnrs, Paris", "r1")  # acronyms keep their case
     assert m("Centre national de la recherche scientifique (Paris)", "r1")
@@ -163,12 +171,20 @@ def test_a_mention_is_a_name_or_acronym_of_one_record():
     assert m(s, "r4")
     assert not m(s, "r4", gold=["r5"])  # part of a name of a gold record
     assert m("Universidade Federal do Rio Grande; UFRN", "r4", gold=["r5"])
+    assert m("北京大学物理学院", "r9")
+    assert m("서울대학교물리학과", "r12")
+    assert m("KAIST전산학부", "r13")
+    assert m("คณะวิทยาศาสตร์จุฬาลงกรณ์มหาวิทยาลัย", "r14")
+    assert not m("mit東京大学", "r15")  # Latin left edge requires a space
+    assert m("dept it東京大学", "r15")
+    assert not m("清华大学附属北京清华长庚医院", "r10", gold=["r11"])  # part of a gold hospital's CJK name
+    assert m("清华大学物理系; 清华大学附属北京清华长庚医院", "r10", gold=["r11"])  # also mentioned standalone
 
 
-def test_mask_mentions_leaves_out_mentioned_negatives_that_have_no_positive(tmp_path):
+def test_mask_mentions_leaves_out_stage1_mentioned_negatives_and_keeps_stage2_unmasked(tmp_path):
     stage1 = [{"s": "Lab, CNRS, Paris", "c": ["r1", "r6", "r2"], "y": [0.1, 0.0, 0.0], "src": "teacher"},
               {"s": "Kyoto University", "c": ["r6", "r1"], "y": [0.9, 0.0], "src": "teacher"}]
-    stage2 = [{"k": "a", "s": "Kyoto University; Ministry of Health", "c": ["r6", "r2", "r7"], "y": [0.0, 1.0, 0.0],
+    stage2 = [{"k": "a", "s": "Lab, CNRS; Ministry of Health", "c": ["r1", "r2", "r7"], "y": [0.0, 1.0, 0.0],
                "fold": 0},
               {"k": "b", "s": "Universidade Federal do Rio Grande do Norte", "c": ["r5", "r4"], "y": [1.0, 0.0],
                "fold": 1}]
@@ -178,11 +194,29 @@ def test_mask_mentions_leaves_out_mentioned_negatives_that_have_no_positive(tmp_
     mask_mentions(str(tmp_path), RECORDS, counts)
     out1 = list(read_jsonl(str(tmp_path / "stage1.jsonl.gz")))
     out2 = list(read_jsonl(str(tmp_path / "stage2.jsonl.gz")))
-    # r1 has no positive and the string has its acronym. r6 has a positive (stage 1), and r4 is a part of r5's name
+    # r1 has no positive and stage1 row 0 has its acronym; stage2 is human-labeled and never masked
     assert out1[0]["m"] == [0, 1, 1]
     assert out1[1] == stage1[1] and out2 == stage2
     assert counts == {"stage1_masked_rows": 1, "stage1_masked_candidates": 1}
     assert sorted(x.name for x in tmp_path.iterdir()) == ["stage1.jsonl.gz", "stage2.jsonl.gz"]
+
+
+def test_oof_inputs_and_fit_platt_use_c_raw_and_count_missed_gold():
+    rows = [
+        {"k": "r0", "s": "Org A", "c": ["a", "b"], "y": [1.0, 0.0]},
+        {"k": "r1", "s": "Org Miss", "c": ["a", "b"], "y": [1.0, 0.0],
+         "c_raw": ["b", "c"], "y_raw": [0.0, 0.0], "missed": 1},
+    ]
+    prepped = oof_inputs(rows)
+    assert prepped[0] == ("r0", "Org A", ["a", "b"], [1.0, 0.0], 0)
+    assert prepped[1] == ("r1", "Org Miss", ["b", "c"], [0.0, 0.0], 1)
+    oof = [{"k": f"p{i}", "c": ["a", "b"], "y": [1.0, 0.0], "z": [3.0, -3.0]} for i in range(40)]
+    oof.append({"k": "miss", "c": ["b", "c"], "y": [0.0, 0.0], "z": [-3.0, -3.0], "missed": 1})
+    cal = fit_platt(oof, threshold=0.5)
+    assert cal["missed_gold"] == 1
+    assert cal["precision"] == 1.0
+    assert cal["recall"] == pytest.approx(40 / 41)
+    assert cal["exact_match"] == pytest.approx(40 / 41)
 
 
 def test_masked_candidates_are_not_in_the_loss():

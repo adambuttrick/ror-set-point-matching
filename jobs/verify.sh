@@ -20,6 +20,10 @@ SPLITS=${SPLITS:-affiliations/test affiliations_unseen_institutions/test datacit
 PUBLISHED=${PUBLISHED:-/set_model/evaluation}
 [ "$ROR_VERSION" = v2.14 ] || die "the published results use ROR v2.14"
 need "$PUBLISHED"
+if [ -n "${EXCLUDE_EQUAL_TO:-}" ]; then
+    read -r -a excl <<< "$EXCLUDE_EQUAL_TO"
+    need "${excl[@]}"
+fi
 
 describe_job
 start=$SECONDS
@@ -49,8 +53,8 @@ for split in $SPLITS; do
         py "$CODE/jobs/check.py" answers "$RUN/$name.jsonl" "$PUBLISHED/predictions/$name.jsonl"
         echo
     } >> "$summary.tmp"
-    GOLD=$gold ANSWERS=$RUN/$name.jsonl REFERENCE=$PUBLISHED/predictions/$name.jsonl bash "$here/evaluate.sh" \
-        > /dev/null
+    GOLD=$gold ANSWERS=$RUN/$name.jsonl REFERENCE=$PUBLISHED/predictions/$name.jsonl \
+        EXCLUDE_EQUAL_TO="${EXCLUDE_EQUAL_TO:-}" bash "$here/evaluate.sh" > /dev/null
     { cat "$RUN/$name.scores.md"; echo; } >> "$summary.tmp"
 done
 mv "$summary.tmp" "$summary"

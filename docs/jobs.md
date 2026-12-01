@@ -11,6 +11,7 @@ This document tells how to run the pipeline on [Hugging Face Jobs](https://huggi
 | `pipeline.sh` | Steps 1 to 4 in one job | GPU |
 | `verify.sh` | Steps 1 to 4 on the test splits, compared with the published results | GPU |
 | `relabel.sh` | Asks the teacher model about the pairs of one shard ([The teacher](#the-teacher)) | GPU |
+| `train.sh` | Runs pytest, trains the retriever and set model (`MODE=smoke`, `unseen` or `full`), and scores validation | GPU |
 | `submit.sh` | Starts a step as a job. It runs on your computer | |
 
 `lib.sh` holds the parts that the steps share. `fetch.py` downloads the inputs and checks them, `shards.py` runs match on several GPUs, and `check.py` compares outputs with the published files.
@@ -142,7 +143,7 @@ jobs/submit.sh evaluate --flavor cpu-basic --timeout 30m \
     -e GOLD=/dataset/data/affiliations/test.jsonl -e ANSWERS=/bucket/runs/my-run/affiliations_test.jsonl
 ```
 
-The step runs `ror_set_point.evaluation.score` ([evaluation.md](evaluation.md#score-answer-files)) and writes the Markdown next to the answers (`<answers>.scores.md`). `REFERENCE` adds other answers of the same strings, and compares the two with the exact McNemar test. `SCORE_ARGS` gives more options, for example `--bootstrap 2000`.
+The step runs `ror_set_point.evaluation.score` ([evaluation.md](evaluation.md#score-answer-files)) and writes the Markdown next to the answers (`<answers>.scores.md`). `REFERENCE` adds other answers of the same strings, and compares the two with the exact McNemar test. `EXCLUDE_EQUAL_TO` passes space-separated training files to `--exclude-equal-to` (left unset in `verify.sh` by default so reproducibility checks cover the full split, and validated up front if set). `SCORE_ARGS` gives more options, for example `--bootstrap 2000`.
 
 ## All steps in one job
 

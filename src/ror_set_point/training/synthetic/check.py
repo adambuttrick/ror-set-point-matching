@@ -5,8 +5,9 @@
           related records, and the names of the labeled records; no form, confidence or batch) and
           --dir/check/key.jsonl (the rest).
   score   reads --dir/check/verdicts_<group>.jsonl ({id, org, form, labels, note}) and prints, for each group and
-          weighted by the group's share of strings, the rates of wrong organization (org = "wrong"), unnatural form
-          (form = "unnatural") and wrong labels (labels other than "right"), with Wilson 95% intervals.
+          weighted by the group's share of strings, the rates of wrong organization (org = "wrong"), unsure
+          organization (org = "unsure"), unnatural form (form = "unnatural") and wrong labels (labels other than
+          "right"), with Wilson 95% intervals per group and stratified Jeffreys 95% intervals for the weighted rate.
 
     python -m ror_set_point.training.synthetic.check sample --dir synthetic --synthetic synthetic/synthetic.jsonl \
         --records records
@@ -22,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import random
 
 from ror_set_point.common.io import read_jsonl
 from ror_set_point.common.records import read_records
@@ -43,6 +45,23 @@ def wilson(k, n, z=1.96):
     c = (p + z * z / (2 * n)) / d
     h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
     return c - h, c + h
+
+
+def weighted_interval(strata, n_draws=20000, seed=20261022, level=0.95):
+    """Stratified 95% interval for sum(w * p) using weight-scaled Jeffreys Beta(k + 0.5 * w, n - k + 0.5 * w) draws
+    per stratum (total prior mass 0.5 across all strata), renormalizing weights over active strata (n > 0) and
+    clamping lo = 0.0 when all counts are 0 (hi = 1.0 when all k == n). strata: [(weight, k, n)]."""
+    active = [(w, k, n) for w, k, n in strata if w > 0 and n > 0]
+    if not active:
+        return float("nan"), float("nan")
+    total_w = sum(w for w, _, _ in active)
+    norm = [(w / total_w, k, n) for w, k, n in active]
+    rng = random.Random(seed)
+    draws = sorted(sum(w * rng.betavariate(k + 0.5 * w, n - k + 0.5 * w) for w, k, n in norm) for _ in range(n_draws))
+    lo_q, hi_q = (1 - level) / 2, 1 - (1 - level) / 2
+    lo = 0.0 if sum(k for _, k, _ in norm) == 0 else draws[int(lo_q * (n_draws - 1))]
+    hi = 1.0 if all(k == n for _, k, n in norm) else draws[int(hi_q * (n_draws - 1))]
+    return lo, hi
 
 
 def sample(a, rows, group, out):
@@ -82,32 +101,41 @@ def score(rows, group, out):
     missing = sorted(set(key) - set(v))
     if missing:
         raise SystemExit(f"{len(missing)} items have no verdict, for example {missing[:5]}")
-    tests = {"wrong organization": lambda x: x["org"] == "wrong", "unnatural form": lambda x: x["form"] == "unnatural",
+    tests = {"wrong organization": lambda x: x["org"] == "wrong",
+             "unsure organization": lambda x: x["org"] == "unsure",
+             "unnatural form": lambda x: x["form"] == "unnatural",
              "wrong labels": lambda x: x["labels"] != "right"}
     total = sum(share[g] for g in script_groups())
     print("| Group | Strings | Judged | " + " | ".join(tests) + " |")
     print("|---|---:|---:|" + "---|" * len(tests))
-    est = collections.defaultdict(lambda: [0.0, 0.0])
+    strata = collections.defaultdict(list)
     for g in script_groups():
         ids = [i for i in key if key[i]["group"] == g]
+        if share[g] and not ids:
+            raise SystemExit(f"group {g!r} has {share[g]} strings in synthetic input but 0 judged items in key.jsonl")
         cells = []
         for t, f in tests.items():
             k = sum(f(v[i]) for i in ids)
             lo, hi = wilson(k, len(ids))
-            cells.append(f"{k} ({100 * k / len(ids):.1f}%, {max(0.0, 100 * lo):.1f}–{100 * hi:.1f})")
-            w, p = share[g] / total, k / len(ids)
-            est[t][0] += w * p
-            est[t][1] += w * w * p * (1 - p) / len(ids)
+            cells.append(f"{k} ({100 * k / len(ids):.1f}%, {max(0.0, 100 * lo):.1f}–{100 * hi:.1f})"
+                         if ids else "–")
+            strata[t].append((share[g] / total if total else 0.0, k, len(ids)))
         print(f"| {g} | {share[g]:,} | {len(ids)} | " + " | ".join(cells) + " |")
-    print(f"| weighted | {total:,} | {len(key)} | " + " | ".join(
-        f"{100 * p:.1f}% ({100 * max(0, p - 1.96 * math.sqrt(var)):.1f}–{100 * (p + 1.96 * math.sqrt(var)):.1f})"
-        for p, var in est.values()) + " |")
+    weighted_cells = []
+    for t in tests:
+        active = [(w, k, n) for w, k, n in strata[t] if w > 0 and n > 0]
+        tw = sum(w for w, _, _ in active)
+        p = sum((w / tw) * k / n for w, k, n in active) if tw else 0.0
+        lo, hi = weighted_interval(strata[t])
+        weighted_cells.append(f"{100 * p:.1f}% ({100 * lo:.1f}–{100 * hi:.1f})")
+    print(f"| weighted | {total:,} | {len(key)} | " + " | ".join(weighted_cells) + " |")
     by_conf = collections.defaultdict(collections.Counter)
     for i, r in key.items():
         by_conf[r["confidence"]]["n"] += 1
         by_conf[r["confidence"]]["wrong"] += tests["wrong organization"](v[i])
-    print("\nWrong organization by the generator's confidence:",
-          ", ".join(f"{c} {x['wrong']} of {x['n']}" for c, x in sorted(by_conf.items())))
+        by_conf[r["confidence"]]["unsure"] += tests["unsure organization"](v[i])
+    print("\nOrganization verdict by the generator's confidence:",
+          ", ".join(f"{c} {x['wrong']} wrong / {x['unsure']} unsure of {x['n']}" for c, x in sorted(by_conf.items())))
 
 
 def main():

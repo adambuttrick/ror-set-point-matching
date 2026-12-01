@@ -78,10 +78,26 @@ def train(model, packer, rows, epochs, lr, steps, rng, a, dev, log, tag):
     return {"steps": total, "seconds": round(time.time() - t0)}
 
 
-def fit_platt(oof):
-    """a, b that minimize the log loss of sigmoid(a * z + b) on the out-of-fold scores, and the fit's measures."""
-    zs = torch.tensor([v for r in oof for v in r["z"]])
-    ys = torch.tensor([v for r in oof for v in r["y"]])
+def oof_inputs(rows):
+    """Prepare held-out stage 2 rows for OOF scoring: uses the raw un-inserted candidate list (c_raw, y_raw) when any
+    gold label was force-inserted, keeping the count of missed gold labels."""
+    out = []
+    for r in rows:
+        if "c_raw" in r:
+            out.append((r["k"], r["s"], r["c_raw"], r["y_raw"], r.get("missed", 0)))
+        else:
+            out.append((r["k"], r["s"], r["c"], r["y"], r.get("missed", 0)))
+    return out
+
+
+def fit_platt(oof, threshold=0.5):
+    """a, b that minimize the log loss of sigmoid(a * z + b) on the out-of-fold scores, and the fit's measures. All
+    candidates on stage 2 are scored unmasked (as at inference time); rows with missed > 0 (gold labels absent from the
+    raw candidate list) count against recall and exact match."""
+    zs_l = [v for r in oof for v in r["z"]]
+    ys_l = [y for r in oof for y in r["y"]]
+    zs = torch.tensor(zs_l, dtype=torch.float32)
+    ys = torch.tensor(ys_l, dtype=torch.float32)
     ab = torch.zeros(2, requires_grad=True)
     opt = torch.optim.LBFGS([ab], max_iter=200, line_search_fn="strong_wolfe")
 
@@ -92,13 +108,26 @@ def fit_platt(oof):
         return loss
     opt.step(closure)
     a, b = 1 + ab[0].item(), ab[1].item()
-    p = torch.sigmoid(a * zs + b)
-    hit = ((p >= 0.5) & (ys >= 0.5)).sum().item()
-    exact = sum(all((calibrate(z, a, b) >= 0.5) == (y >= 0.5) for z, y in zip(r["z"], r["y"])) for r in oof)
-    return {"a": a, "b": b, "candidates": len(zs),
+    p_raw = torch.sigmoid(a * zs + b)
+    hit = named = gold_in = exact = 0
+    total_missed = 0
+    for r in oof:
+        missed = r.get("missed", 0)
+        total_missed += missed
+        row_ok = not missed
+        for z, y in zip(r["z"], r["y"]):
+            pred = calibrate(z, a, b) >= threshold
+            pos = y >= 0.5
+            named += pred
+            gold_in += pos
+            hit += pred and pos
+            row_ok &= pred == pos
+        exact += row_ok
+    return {"a": a, "b": b, "candidates": len(zs), "missed_gold": total_missed,
             "log_loss_raw": F.binary_cross_entropy_with_logits(zs, ys).item(),
-            "log_loss_calibrated": F.binary_cross_entropy(p, ys).item(),
-            "precision": hit / max(1, (p >= 0.5).sum().item()), "recall": hit / max(1, (ys >= 0.5).sum().item()),
+            "log_loss_calibrated": F.binary_cross_entropy(p_raw, ys).item(),
+            "precision": hit / max(1, named),
+            "recall": hit / max(1, gold_in + total_missed),
             "exact_match": exact / max(1, len(oof))}
 
 
@@ -192,9 +221,14 @@ def main():
         te = [r for r in S2 if r["fold"] == f]
         summary[f"stage2_fold{f}"] = train(model, packer, tr, a.epochs2, a.lr / 2, steps2, rng, a, dev, log,
                                            f"s2 fold {f}")
-        z = scores(model, packer, [(r["s"], r["c"]) for r in te], dev)
-        oof += [{"k": r["k"], "c": r["c"], "y": r["y"], "z": zz} for r, zz in zip(te, z)]
-    cal = fit_platt(oof)
+        te_oof = oof_inputs(te)
+        z = scores(model, packer, [(s, c) for _, s, c, _, _ in te_oof], dev)
+        for (k, _, c, y, missed), zz in zip(te_oof, z):
+            row = {"k": k, "c": c, "y": y, "z": zz}
+            if missed:
+                row["missed"] = missed
+            oof.append(row)
+    cal = fit_platt(oof, a.threshold)
     log(f"calibration {json.dumps(cal)}")
     with open(os.path.join(a.out, "calibration.json"), "w", encoding="utf-8") as f:
         json.dump(cal, f, indent=1)

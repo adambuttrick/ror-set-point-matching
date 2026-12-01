@@ -118,7 +118,7 @@ uv run python -m ror_set_point.training.synthetic.check score --dir synthetic --
     --records dataset/data/ror_records
 ```
 
-The step prints each rate for each group with a Wilson 95% interval, and weighted by the share of strings in each group. Use the strings only when the weighted rate of wrong organization is 10% or less.
+The step prints each rate (`wrong organization`, `unsure organization`, `unnatural form` and `wrong labels`) for each group with a Wilson 95% interval, and weighted by the share of strings in each group with a stratified Jeffreys 95% interval (so groups with zero observed errors still contribute upper-bound uncertainty). Use the strings only when the weighted rate of wrong organization is 10% or less.
 
 The check of the released strings gave these results:
 
