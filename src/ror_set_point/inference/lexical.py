@@ -37,11 +37,14 @@ ID. Thus the order does not depend on the order of the records in the folder, an
     ix = LexicalIndex("records")                             # a few seconds
     ix.top("Dept. of Physics, Univ. of Tokyo, Japan", 10)    # -> [ROR ID, ...]
 """
+import gc
 import hashlib
 import itertools
 import math
 import multiprocessing
+import os
 import re
+import sys
 import unicodedata
 from collections import defaultdict
 
@@ -124,38 +127,47 @@ def _set_index(ix):
     _index = ix
 
 
+def _init_worker(ix):
+    _set_index(ix)
+    os.environ["OMP_NUM_THREADS"] = "1"
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        torch.set_num_threads(1)
+
+
+def _window_bits(ix, k):
+    # Skip allocation when ranked() is overridden (stub indexes may lack vocab) or k <= 0.
+    if getattr(ix.ranked, "__func__", None) is not LexicalIndex.ranked or k <= 0:
+        return None
+    return np.zeros(len(ix.vocab), dtype=np.uint32)
+
+
 def _top_part(args):
     texts, k = args
-    return [_index.top(s, k) for s in texts]
+    ror_ids = _index.ror_ids
+    return [[ror_ids[n] for n in ids] for ids in _index_part((texts, k))]
 
 
 def _index_part(args):
     texts, k = args
-    # Respect custom rankings and the original slice semantics for negative limits.
-    if getattr(_index.ranked, "__func__", None) is not LexicalIndex.ranked or k < 0:
-        return [_index.ranked(s)[:k] for s in texts]
-    k = min(k, 100)
-    bits = np.zeros(len(_index.vocab), dtype=np.uint32)
-    out = []
-    for s in texts:
-        ids = [n for n, _ in _index.lexical(s, k=k, window_bits=bits)]
-        # Every name match scores at least 0.5. Only unused positions can go to acronyms (0.4).
-        if len(ids) < k:
-            ids = list(dict.fromkeys(ids + _index.acronyms(s, per=10)))[:k]
-        out.append(ids)
-    return out
+    if not texts:
+        return []
+    bits = _window_bits(_index, k)
+    return [_index.top_indices(s, k, window_bits=bits) for s in texts]
 
 
 class LexicalIndex:
     def __init__(self, records):
-        """records: a records folder. The index holds the names, acronyms and places of its records."""
+        """records: a records folder or iterable of record dicts. The index holds the names, acronyms and places of
+        its records."""
         self.tok = Tokenizer()
         self.ror_ids = []            # record number -> ROR ID
         self.places = []             # record number -> its cities and countries, folded and lowercased
         self.variants = []           # (record number, token tuple)
         self.acr = defaultdict(set)  # acronym -> record numbers
         vocab = {}                   # token -> token number
-        for n, r in enumerate(read_records(records)):
+        rows = read_records(records) if isinstance(records, (str, os.PathLike)) else records
+        for n, r in enumerate(rows):
             self.ror_ids.append(r["ror_id"])
             self.places.append(tuple(dict.fromkeys(self.tok.fold(p).lower() for x in r["places"]
                                                    for p in (x["city"], x["country"]) if p)))
@@ -203,6 +215,10 @@ class LexicalIndex:
         self.pre_var = pv[np.argsort(pt, kind="stable")].astype(np.int32)
         self.pre_start = np.concatenate([[0], np.cumsum(np.bincount(pt, minlength=len(vocab)))])
         self.var_tok, self.var_start, self.var_len = tok.astype(np.int32), start, length
+        idf_get = self.idf.get
+        self.var_rec = np.fromiter((rec for rec, _ in self.variants), np.int32, n)
+        # Use Python sum() rather than np.bincount so tie-breaking matches lexical()'s float accumulation bit-for-bit.
+        self.var_tot = np.fromiter((sum([idf_get(w, 0.0) for w in t]) for _, t in self.variants), np.float64, n)
         self.df, self.idf_of, self.cut = df, idf, cut
 
     def screen(self, wins, gather_df=20000, window_bits=None):
@@ -221,12 +237,13 @@ class LexicalIndex:
         tok = self.var_tok[ranges(self.var_start[v], length)]
         pair = np.repeat(np.arange(len(v)), length)
         if window_bits is not None and len(wins) <= 32:
-            # The index worker reuses one bit per window for each vocabulary token. A token
-            # can occur in several windows. Clear just the touched entries before the next text.
+            # Reuse one bit per window for each vocabulary token; always clear touched entries.
             flags = 1 << np.arange(len(wins), dtype=np.uint32)
-            np.bitwise_or.at(window_bits, u, flags[j])
-            hit = (window_bits[tok] & flags[win[pair]]) != 0
-            window_bits[u] = 0
+            try:
+                np.bitwise_or.at(window_bits, u, flags[j])
+                hit = (window_bits[tok] & flags[win[pair]]) != 0
+            finally:
+                window_bits[u] = 0
         else:
             keys = np.sort(j * len(self.vocab) + u)
             key = win[pair] * len(self.vocab) + tok
@@ -245,62 +262,103 @@ class LexicalIndex:
         ROR ID."""
         return hashlib.blake2b(f"{s}\0{self.ror_ids[n]}".encode(), digest_size=8).digest()
 
-    def lexical(self, s, k=25, gather_df=20000, *, window_bits=None):
+    def lexical(self, s, k=25, gather_df=20000, *, window_bits=None, low=None):
         """[(record number, score)]: the best name-coverage score of each record, plus a bonus when the string
         names one of its cities or countries. Records with the same score are in the order of tie()."""
         scores = defaultdict(float)
         wins = [set(self.tok.tokens(win)) for win in segments(s)]
+        idf_get = self.idf.get
+        variants = self.variants
+        var_tot = self.var_tot
         for j, vi in self.screen(wins, gather_df, window_bits):
             T = wins[j]
-            n, t = self.variants[vi]
-            tot = sum(self.idf.get(w, 0) for w in t)
+            n, t = variants[vi]
+            tot = var_tot.item(vi)
             if tot <= 0:
                 continue
-            got = sum(self.idf.get(w, 0) for w in t if w in T)
+            got = sum([idf_get(w, 0.0) for w in t if w in T])
             if got < 5.0:  # generic-only overlap ("hospital", "university of")
                 continue
             cov = got / tot + 0.25 * (got >= tot - 1e-9)
             if cov > scores[n]:
                 scores[n] = cov
-        low = self.tok.fold(s).lower()
+        if not scores:
+            return []
+        low = self.tok.fold(s).lower() if low is None else low
         ranked = sorted((-(c + 0.15 * self.here(n, low)), self.tie(s, n), n) for n, c in scores.items() if c >= 0.5)
         return [(n, round(-sc, 3)) for sc, _, n in ranked[:k]]
 
-    def acronyms(self, s, per=6):
+    def acronyms(self, s, per=6, *, low=None):
         """Record numbers whose acronym is a token of s: per acronym, up to per records, those in the string's
         city or country first, then in the order of tie(). The result is in the same order."""
-        low = self.tok.fold(s).lower()
         toks = set(re.findall(r"[A-Za-z][A-Za-z0-9&\-]{1,11}", s))
         toks |= {p for t in list(toks) if "-" in t for p in t.split("-") if len(p) >= 2}  # "IPCF-CNR"
         toks |= {d.replace(".", "") for d in re.findall(r"\b(?:[A-Z]\.){2,8}", s)}  # "U.L.B." -> "ULB"
         hits = [self.acr[w] for w in toks if w in self.acr and any(c.isupper() for c in w)]
+        if not hits:
+            return []
+        low = self.tok.fold(s).lower() if low is None else low
         key = {n: (-self.here(n, low), self.tie(s, n)) for ids in hits for n in ids}
         return sorted({n for ids in hits for n in sorted(ids, key=key.get)[:per]}, key=key.get)
 
     def ranked(self, s):
         """Record numbers in rank order: the lexical top 100, then acronym matches (up to 10 for each acronym) at
         score 0.4."""
-        seen = dict(self.lexical(s, k=100))
-        for n in self.acronyms(s, per=10):
+        low = self.tok.fold(s).lower()
+        seen = dict(self.lexical(s, k=100, low=low))
+        for n in self.acronyms(s, per=10, low=low):
             seen.setdefault(n, 0.4)
         return [n for n, _ in sorted(seen.items(), key=lambda x: -x[1])][:100]
 
+    def top_indices(self, s, k=10, *, window_bits=None):
+        """Record numbers of the top k records, matching ranked(s)[:k]."""
+        # Respect custom rankings and the original slice semantics for negative limits.
+        if getattr(self.ranked, "__func__", None) is not LexicalIndex.ranked or k < 0:
+            return self.ranked(s)[:k]
+        if k == 0:
+            return []
+        k_eff = min(k, 100)
+        low = self.tok.fold(s).lower()
+        ids = [n for n, _ in self.lexical(s, k=k_eff, window_bits=window_bits, low=low)]
+        # Every name match scores at least 0.5. Only unused positions can go to acronyms (0.4).
+        if len(ids) < k_eff:
+            ids = list(dict.fromkeys(ids + self.acronyms(s, per=10, low=low)))[:k_eff]
+        return ids
+
+    def many_indices(self, texts, k=10, workers=1, chunk=128, pool=None):
+        """top_indices() for each text, reusing a window_bits buffer in-process or a fork pool."""
+        if not texts:
+            return []
+        if pool is None:
+            if workers <= 1 or len(texts) <= chunk:
+                bits = _window_bits(self, k)
+                return [self.top_indices(s, k, window_bits=bits) for s in texts]
+            with self.pool(workers) as p:
+                return list(self.submit_indices(texts, k, p, chunk))
+        return list(self.submit_indices(texts, k, pool, chunk))
+
     def top(self, s, k=10):
         """The ROR IDs of the top k records."""
-        return [self.ror_ids[n] for n in self.ranked(s)[:k]]
+        return [self.ror_ids[n] for n in self.top_indices(s, k)]
 
     def pool(self, workers):
         """workers forked processes for top_many, to keep between calls (not on Windows)."""
-        return multiprocessing.get_context("fork").Pool(workers, _set_index, (self,))
+        _set_index(self)
+        gc.freeze()
+        return multiprocessing.get_context("fork").Pool(workers, _init_worker, (self,))
 
     def top_many(self, texts, k=10, workers=1, chunk=256, pool=None):
         """top() for each text. workers > 1 gives parts of chunk texts to forked processes (not on Windows). pool:
         processes from pool(), in place of new ones."""
+        if not texts:
+            return []
         if pool is None:
             if workers <= 1 or len(texts) <= chunk:
-                return [self.top(s, k) for s in texts]
-            with self.pool(workers) as pool:
-                return self.top_many(texts, k, chunk=chunk, pool=pool)
+                bits = _window_bits(self, k)
+                ror_ids = self.ror_ids
+                return [[ror_ids[n] for n in self.top_indices(s, k, window_bits=bits)] for s in texts]
+            with self.pool(workers) as p:
+                return list(self.submit(texts, k, p, chunk))
         return list(self.submit(texts, k, pool, chunk))
 
     def submit(self, texts, k, pool, chunk=256):
