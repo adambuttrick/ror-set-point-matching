@@ -42,7 +42,7 @@ def test_fresh_reviewer_uses_only_base_and_record_text(miner, monkeypatch):
 
 
 def test_fit_miner_uses_fold_retrieval_then_trains_both_stages(miner, monkeypatch):
-    from ror_set_point.inference.interaction import Inputs
+    from ror_set_point.inference.interaction_alignment import AlignedInputs
 
     events = []
 
@@ -62,7 +62,7 @@ def test_fit_miner_uses_fold_retrieval_then_trains_both_stages(miner, monkeypatc
         def prepare(texts, pool):
             assert pool == "active"
             i = torch.tensor([[1, 0, -1]] * len(texts))
-            return Inputs(i, i, i)
+            return AlignedInputs(i, i, i, i, i)
 
         return SimpleNamespace(m=m, key={"weights": "fold"}, device="cpu", prepare=prepare)
 

@@ -9,7 +9,7 @@ import torch
 from safetensors.numpy import save_file
 
 from ror_set_point.common.io import sha256
-from ror_set_point.inference.interaction import Inputs
+from ror_set_point.inference.interaction_alignment import AlignedInputs
 
 
 @pytest.fixture
@@ -37,7 +37,7 @@ def test_filtered_teacher_rows_preserve_candidate_and_text_alignment(jobs, tmp_p
 
     def prepare(texts, saved):
         assert texts == ["keep", "last"]
-        return Inputs(saved[0], saved[1], saved[1])
+        return AlignedInputs(saved[0], saved[1], saved[1], saved[1], saved[1])
 
     table = SimpleNamespace(device="cpu", key={"weights": "w", "records": "r"}, prepare=prepare)
     texts, batch, y = interaction.teacher_rows(table, tmp_path, with_texts=True)

@@ -59,9 +59,14 @@ def test_ties_use_rank_and_metadata_counts_links_outside_the_candidate_set(graph
     assert not out[1, 0, 2:].any()
 
 
-def test_no_links_or_candidates(tmp_path):
+def test_no_links_preloaded_rows_and_duplicate_ror_id_guard(tmp_path):
     write_jsonl(str(tmp_path / "records.jsonl"), [{"ror_id": "alone"}])
     graph = RelationIndex(tmp_path, "cpu")
     index = torch.tensor([[0, -1]])
+    assert not graph.relation(index).any()
     assert not graph.features(index, torch.ones(1, 2, 48)).any()
     assert graph.features(index[:, :0], torch.ones(1, 0, 48)).shape == (1, 0, 12)
+    from_rows = RelationIndex([{"ror_id": "a"}, {"ror_id": "b", "relations": {"parent": [{"id": "a"}]}}], "cpu")
+    assert from_rows.relation(torch.tensor([[1, 0]])).tolist() == [[[0, 1], [-1, 0]]]
+    with pytest.raises(ValueError, match="duplicate"):
+        RelationIndex([{"ror_id": "dup"}, {"ror_id": "dup"}], "cpu")

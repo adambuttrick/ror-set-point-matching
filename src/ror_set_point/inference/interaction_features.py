@@ -2,6 +2,13 @@
 
 import torch
 
+F_POOLED = 0
+F_DENSE_RANK = 1
+F_DENSE_RR = 2
+F_LEX_RANK = 3
+F_LEX_RR = 4
+F_REC_EXACT_IDF = 32
+
 
 def _margin(values):
     """Gap to the strongest other record, zero for ties and rows without competitors.
@@ -34,7 +41,7 @@ def _summaries(sim, exact, bigrams, valid, weights, count, total):
 
 
 @torch.no_grad()
-def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf):
+def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf, *, rvec_scale=None):
     """Return [batch, candidates, 48] float32 features. Token and candidate padding use -1.
 
     qvec and rvec are unit vectors for each token. scores are pooled cosines, ranks and lex
@@ -69,7 +76,13 @@ def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf)
 
     # Use one matrix product per query, without repeating the query for every candidate.
     # Keep the large [B,T,C,S] product in the input dtype. Only the maxima need float32.
-    records = rvec.index_select(0, ix).reshape(b, c * s, -1)
+    records = rvec.index_select(0, ix)
+    if rvec_scale is not None:
+        scale = rvec_scale.index_select(0, ix) if rvec_scale.ndim >= 1 and rvec_scale.shape[0] == rvec.shape[0] else rvec_scale
+        records = records.to(qvec.dtype) * scale.to(qvec.dtype)
+    elif records.dtype != qvec.dtype:
+        records = records.to(qvec.dtype)
+    records = records.reshape(b, c * s, -1)
     pairs = torch.bmm(qvec, records.transpose(1, 2)).view(b, t, c, s)
     pairs.masked_fill_((~qmask).transpose(1, 2).unsqueeze(-1) | (~rmask).unsqueeze(1), -2.)
     qmax, rmax = pairs.amax(-1).float(), pairs.amax(1).float()
@@ -96,8 +109,8 @@ def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf)
     best_margin = margin.masked_fill(~qmask, -3.).amax(-1)
     shared = qhit.sum(1, keepdim=True, dtype=torch.float32)
     unique = qw * (qhit & (shared == 1))
-    # Dense rank breaks ties in quantized pooled scores.
-    leader = ranks.masked_fill(pooled != pooled.amax(1, keepdim=True), 33.).argmin(1)
+    # Break pooled ties consistently with interaction_graph (dense rank, then lexical rank).
+    leader = (11 * ranks + lex).masked_fill(pooled != pooled.amax(1, keepdim=True), 1e9).argmin(1)
     leader = leader[:, None, None].expand(b, 1, t)
     features.extend([
         peak.masked_fill(peak == -2, 0.), best_margin.masked_fill(best_margin == -3, 0.),

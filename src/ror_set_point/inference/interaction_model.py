@@ -3,6 +3,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .interaction_alignment import TokenAlignment
+
 
 class _SetBlock(nn.Module):
     """Self-attention over the query and the candidates, with no candidate positions."""
@@ -31,7 +33,7 @@ class InteractionModel(nn.Module):
 
     hidden_size = 256
 
-    def __init__(self, feature_count=48):
+    def __init__(self, feature_count=60, *, align_k=8, align_dense_k=6):
         super().__init__()
         self.project = nn.Linear(768, 64, bias=False)
         self.slot_bias = nn.Parameter(torch.zeros(4, 4))
@@ -40,6 +42,7 @@ class InteractionModel(nn.Module):
         self.blocks = nn.ModuleList(_SetBlock() for _ in range(3))
         self.norm = nn.LayerNorm(self.hidden_size)
         self.head = nn.Linear(self.hidden_size, 1)
+        self.alignment = TokenAlignment(align_k=align_k, align_dense_k=align_dense_k)
 
     def _slots(self, x):
         # Normalize the shared projection so its scaled dot product is 8 times cosine
@@ -47,11 +50,13 @@ class InteractionModel(nn.Module):
         x = self.project(x)
         return (8 * F.normalize(x, dim=-1, eps=1e-6)).to(x.dtype)
 
-    def forward(self, query_slots, record_slots, features, mask, return_hidden=False, evidence=None, projected=False):
+    def forward(self, query_slots, record_slots, features, mask, evidence=None, projected=False):
         """[B,4,768], [B,C,4,768] (or [B,C,4,64] when projected), [B,C,F], [B,C] (true if valid).
-        Return float32 logits [B,C] and optionally the final candidate states [B,C,256].
+        Return float32 logits [B,C].
         """
         b, c = mask.shape
+        if b == 0:
+            return torch.empty((0, c), dtype=torch.float32, device=mask.device)
         query_slots = query_slots.masked_fill(~mask.any(1)[:, None, None], 0)
         record_slots = record_slots.masked_fill(~mask[:, :, None, None], 0)
         if not torch.is_autocast_enabled(query_slots.device.type):
@@ -78,5 +83,4 @@ class InteractionModel(nn.Module):
         for block in self.blocks:
             x = block(x, valid)
         hidden = self.norm(x[:, 1:]).masked_fill(~mask.unsqueeze(-1), 0)
-        logits = self.head(hidden).squeeze(-1).float().masked_fill(~mask, -1e4)
-        return (logits, hidden) if return_hidden else logits
+        return self.head(hidden).squeeze(-1).float().masked_fill(~mask, -1e4)
