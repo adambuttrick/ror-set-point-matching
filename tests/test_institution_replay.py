@@ -174,6 +174,61 @@ def test_primary_only_and_replay_scorer_flow(job, monkeypatch, tmp_path):
     assert sorted(json.loads((out / "checkpoints.json").read_text())) == ["model/reviewer.safetensors"]
 
 
+def test_calibrate_reviewer_records_fit_oof_provenance_and_warns_when_unreserved(job, monkeypatch, tmp_path, capsys):
+    out = tmp_path / "run_cal"
+    out.mkdir()
+    model_dir = tmp_path / "fast"
+    for name in job.MODEL_FILES:
+        if name.startswith(("retriever/", "set_model/")):
+            (model_dir / name).parent.mkdir(parents=True, exist_ok=True)
+            (model_dir / name).write_text(name)
+    train_dir = model_dir / "training_data/set_data"
+    train_dir.mkdir(parents=True)
+    write_jsonl(str(train_dir / "stage1.jsonl.gz"), [dict(src="teacher", s=f"t{i}") for i in range(3)])
+    write_jsonl(str(train_dir / "stage2.jsonl.gz"), [])
+    fit_dir = model_dir / "training_data/fit"
+    fit_dir.mkdir(parents=True)
+    (fit_dir / "fit.json").write_text(json.dumps({"reviewer": {"depth": 22}}))
+    records = tmp_path / "records"
+    records.mkdir()
+    write_jsonl(str(records / "train.jsonl"), [dict(ror_id="r0", text="Org 0")])
+    (out / "audit.json").write_text("{}")
+    dataset = tmp_path / "mined"
+    dataset.mkdir()
+    (dataset / "manifest.json").write_text("{}")
+    orig_scorer = tmp_path / "orig_scorer.safetensors"
+    orig_scorer.write_text("orig-scorer")
+    orig_reviewer = tmp_path / "orig_reviewer.safetensors"
+    orig_reviewer.write_text("orig-reviewer")
+
+    def fake_fit_single(teacher, rows, sc, out_dir, seed, name="hard", *, model_dir=None, cal_rows=None):
+        assert cal_rows and len(cal_rows) > 0
+        p = job.checkpoint(out_dir, name, seed)
+        p.write_text("trained-hard-reviewer")
+        return dict(steps=1, rows=len(rows), calibration={"a": 1.1, "b": 0.1})
+
+    monkeypatch.setenv("STRICT_VERIFY_RELEASE", "0")
+    monkeypatch.setenv("FAST_ROOT", str(model_dir))
+    monkeypatch.setenv("RUN", str(out))
+    monkeypatch.setenv("RECORDS", str(records))
+    monkeypatch.setenv("MINED", str(dataset))
+    monkeypatch.setenv("MINED_SHA", sha256(dataset / "manifest.json"))
+    monkeypatch.setattr(job, "timing_texts", lambda rows: ["t0"])
+    monkeypatch.setattr(job, "check_fit", lambda *args: (orig_scorer, orig_reviewer))
+    monkeypatch.setattr(job, "load", lambda *args, **kw: (examples(), set(range(20))))
+    monkeypatch.setattr(job, "fit_single", fake_fit_single)
+    monkeypatch.setattr(job.SetMatcher, "from_pretrained", lambda *a, **kw: SimpleNamespace(packed=True))
+    monkeypatch.setattr(job.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(job, "load_reviewer", lambda base, orig, sm, sc: object())
+
+    job.main(["--primary-only", "--calibrate-reviewer"])
+    err = capsys.readouterr().err
+    assert "CALIBRATE_REVIEWER=1 requested, but upstream STEP=fit did not hold out" in err
+    training = json.loads((out / "training.json").read_text())
+    assert training["calibration"] == {"a": 1.1, "b": 0.1}
+    assert training["calibration_oof_from_fit"] is False
+
+
 @pytest.mark.parametrize("key", ["FINAL_EVAL", "EVAL_TESTS"])
 def test_refuse_test_requests_before_accessing_inputs(job, monkeypatch, key):
     monkeypatch.setenv(key, "1")

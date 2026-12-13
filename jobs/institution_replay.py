@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import torch
@@ -190,7 +191,21 @@ def main(argv=None):
                           manifest_sha=digest, verify_release=verify)
 
     cal_rows = None
+    cal_oof_from_fit = None
     if a.calibrate_reviewer:
+        fit_report_path = (fit_dir if fit_dir is not None else (training_dir(model_dir) / "fit")) / "fit.json"
+        cal_oof_from_fit = False
+        if fit_report_path.is_file():
+            fit_report = json.loads(fit_report_path.read_text())
+            cal_oof_from_fit = "calibration" in fit_report.get("reviewer", {})
+        if not cal_oof_from_fit:
+            print(
+                "warning: CALIBRATE_REVIEWER=1 requested, but upstream STEP=fit did not hold out "
+                "reserve_for_gate strings; set CALIBRATE_REVIEWER=1 in both STEP=fit and STEP=replay "
+                "for strictly out-of-fold Platt fitting",
+                file=sys.stderr,
+                flush=True,
+            )
         cal_rows = [r for r in eligible if reserve_for_gate(r["s"])]
         eligible = [r for r in eligible if not reserve_for_gate(r["s"])]
         hard = hard & {r["k"] for r in eligible}
@@ -259,6 +274,7 @@ def main(argv=None):
         training["trials"].append(trial)
     if fitted_cal is not None:
         training["calibration"] = fitted_cal
+        training["calibration_oof_from_fit"] = bool(cal_oof_from_fit)
     (out / "training.json").write_text(json.dumps(training, indent=2, allow_nan=False))
     (out / "checkpoints.json").write_text(json.dumps(checkpoints, indent=2))
     router = BenefitRouter(policy=Policy(threshold=0.5), calibration=fitted_cal) if fitted_cal is not None else None

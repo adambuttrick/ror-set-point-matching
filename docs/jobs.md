@@ -12,7 +12,7 @@ This document tells how to run the pipeline on [Hugging Face Jobs](https://huggi
 | `verify.sh` | Steps 1 to 4 on the test splits, compared with the published results | GPU |
 | `relabel.sh` | Asks the teacher model about the pairs of one shard ([The teacher](#the-teacher)) | GPU |
 | `train.sh` | Runs pytest, trains the retriever and set model (`MODE=smoke`, `unseen` or `full`), and scores validation | GPU |
-| `strict_accelerated.sh` | [Train the fast matcher](training-5-fast.md) or merge the results from five folds | GPU for training, CPU for merge |
+| `strict_accelerated.sh` | [Audit](training-5-fast.md#check-the-training-split), [train the fast matcher](training-5-fast.md) or merge five folds (`STEP=audit`, `fit`, `merge` or `replay`) | GPU for training, CPU for audit and merge |
 | `institution_crossfit.sh` | [Find difficult training examples](institution-mining.md) | One GPU per fold |
 | `institution_eval.sh` | Check validation and measure speed. With `FINAL_EVAL=1`, run the [four tests](institution-suite.md) | One GPU |
 | `submit.sh` | Starts a step as a job. It runs on your computer | |

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Mount the fast model or foundation training directory at FAST_ROOT (default /fast).
+# audit checks training files against validation and test splits and writes RUN/audit.json.
 # fit trains the scorer and the initial reviewer. Set LABELS to reuse saved teacher scores.
 # merge checks the five pairs of fold jobs. Set E5_RUN and MINE_RUN to their output directories.
 # replay uses the released fit and mined rows unless FIT or MINED and MINED_SHA are set.
 _CALLER_RECORDS=${RECORDS:-}
 source "$(dirname "$0")/lib.sh"
-: "${RUN:?choose a fresh output directory}" "${STEP:?fit, merge or replay}"
+: "${RUN:?choose a fresh output directory}" "${STEP:?audit, fit, merge or replay}"
 [ "${FINAL_EVAL:-0}" = 0 ] && [ "${EVAL_TESTS:-0}" = 0 ] || die "training data only"
 [ ! -e "$RUN" ] || die "choose a fresh RUN directory"
 FAST_ROOT=${FAST_ROOT:-/fast}
@@ -28,9 +29,24 @@ AUDIT=${AUDIT:-$TRAIN_ROOT/fit/audit.json}
 export FAST_ROOT TRAIN_ROOT MODE RECORDS HELD AUDIT STEP
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2} RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-12}
 [ -e "$RECORDS/records.jsonl.gz" ] || [ -e "$RECORDS/records.jsonl" ] || [ -e "$RECORDS/train.jsonl" ]     || die "$RECORDS has no records.jsonl.gz, records.jsonl or train.jsonl"
-need "$AUDIT"
+if [ "$STEP" != audit ]; then need "$AUDIT"; fi
 if [ "$MODE" = unseen ]; then need "$HELD"; fi
 case "$STEP" in
+    audit)
+        DATA=${DATA:-/dataset/data}
+        RET_AUDIT=$FAST_ROOT/retriever
+        if [ ! -d "$RET_AUDIT" ]; then RET_AUDIT=$TRAIN_ROOT/retriever; fi
+        SM_AUDIT=$FAST_ROOT/set_model
+        if [ ! -d "$SM_AUDIT" ]; then SM_AUDIT=$TRAIN_ROOT/set_model; fi
+        need "$DATA" "$TRAIN_ROOT/retriever_data" "$TRAIN_ROOT/set_data" "$RET_AUDIT" "$SM_AUDIT"
+        describe_job
+        mkdir -p "$RUN"
+        run py "$CODE/jobs/strict_audit.py" --mode "$MODE" --data "$DATA" \
+            --retriever-data "$TRAIN_ROOT/retriever_data" --set-data "$TRAIN_ROOT/set_data" \
+            --retriever-model "$RET_AUDIT" --set-model "$SM_AUDIT" \
+            --records "$RECORDS" --out "$RUN/audit.json"
+        exit
+        ;;
     fit)
         if [ -n "${LABELS:-}" ]; then need "$LABELS/manifest.json" "$LABELS/checksums.json"; fi
         ;;
