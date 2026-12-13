@@ -28,8 +28,14 @@ class FakeLexical:
         self.used.append(pool)
         return [[f"r{h('lex', s, str(i)) % 40}" for i in range(k)] for s in texts]
 
+    def submit(self, texts, k, pool):
+        return iter(self.top_many(texts, k, pool=pool))
+
 
 class FakeRetriever:
+    def search_ids(self, texts, k):
+        return (ids for ids, _, _ in self.search(texts, k))
+
     def search(self, texts, k):
         for s in texts:
             yield [f"r{h('ret', s, str(i)) % 40}" for i in range(k)], [0.5] * k, None
@@ -56,9 +62,9 @@ class FakeMatcher(Matcher):
         self.lexical, self.retriever, self.set_model = FakeLexical(), FakeRetriever(), FakeSetModel()
         self.calls = []
 
-    def match(self, texts, *args):
+    def match(self, texts, *args, **kwargs):
         self.calls.append(list(texts))
-        return super().match(texts, *args)
+        return super().match(texts, *args, **kwargs)
 
 
 def expected(text, m):
@@ -91,6 +97,15 @@ def main(monkeypatch, m, mode, inp, out, *args):
                                       "--retriever", "-", "--set-model", "-", *args])
     match.main()
     return out.read_bytes()
+
+
+def test_match_uses_overridden_candidates():
+    class CustomMatcher(FakeMatcher):
+        def candidates(self, texts, workers=1, pool=None):
+            assert texts == ["x", "y"] and workers == 4 and pool == "kept"
+            return [[], []]
+
+    assert CustomMatcher().match(["x", "y", "x"], workers=4, pool="kept") == [[], [], []]
 
 
 def test_unique_and_chunks():
@@ -137,6 +152,29 @@ def test_lexical_pool_is_made_once(tmp_path, monkeypatch):
     m = FakeMatcher()
     main(monkeypatch, m, "run", inp, tmp_path / "out.jsonl", "--chunk-size", "20", "--workers", "4")
     assert m.lexical.pools == 1 and m.lexical.used == ["pool 1"] * 5
+
+
+def test_retrieval_overlaps_lexical_and_preserves_candidate_order():
+    m = FakeMatcher()
+    events = []
+
+    def submit(texts, k, pool):
+        events.append("submit")
+
+        def results():
+            events.append("consume")
+            yield from FakeLexical().top_many(texts, k)
+        return results()
+
+    def search_ids(texts, k):
+        events.append("search")
+        yield from FakeRetriever().search_ids(texts, k)
+
+    m.lexical.submit = submit
+    m.retriever.search_ids = search_ids
+    assert m.candidates(TEXTS, pool=object()) == FakeMatcher().candidates(TEXTS)
+    assert events == ["submit", "search", "consume"]
+    assert m.match([]) == []
 
 
 @pytest.mark.parametrize("kind", ["jsonl", "txt"])

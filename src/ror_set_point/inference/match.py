@@ -9,7 +9,7 @@ Modes:
   candidates  writes {id, text, candidates}: the retriever's top --k, then the lexical top --lexical-k that are not
               already there, cut at --cap, in a fixed random order for each string
   answer      reads candidate rows (--input) and writes {id, ror_ids, p}: the candidates with p >= the threshold
-  run         candidates, then answer
+  run         candidates, then answer. Use --fast with a model folder to score shortlists instead
 
 --input is a JSON Lines file (fields --text-field and --id-field) or a .txt file with one string on each line (the
 id is the line number). The input is done in chunks of --chunk-size rows, and the rows of each chunk are added to
@@ -61,16 +61,31 @@ class Matcher:
         """The candidates of each string. Each distinct string is done once. workers: processes for the lexical
         index. pool: processes from self.lexical.pool(), kept between calls."""
         u, at = unique(texts)
-        lexical = self.lexical.top_many(u, self.lexical_k, workers, pool=pool)
-        out = []
-        for text, lex, (ids, _, _) in zip(u, lexical, self.retriever.search(u, self.k)):
-            out.append(order(list(dict.fromkeys(ids + lex))[:self.cap], text, self.seed))
+        out = self._prepare(u, workers, pool)
         return [out[i] for i in at]
+
+    def _prepare(self, texts, workers, pool):
+        """Start lexical lookup before dense retrieval. Consume both lists in input order."""
+        if not texts:
+            return []
+        if pool is None and workers > 1 and len(texts) > 256:
+            with self.lexical.pool(workers) as pool:
+                return self._prepare(texts, workers, pool)
+        if pool is None:
+            lexical = self.lexical.top_many(texts, self.lexical_k)
+        else:
+            lexical = self.lexical.submit(texts, self.lexical_k, pool)
+        dense = self.retriever.search_ids(texts, self.k)
+        return [self._merge(text, ids, lex) for text, ids, lex in zip(texts, dense, lexical, strict=True)]
+
+    def _merge(self, text, ids, extra):
+        return order(list(dict.fromkeys(ids + extra))[:self.cap], text, self.seed)
 
     def match(self, texts, batch_size=32, workers=1, batch_tokens=65536, pool=None):
         """[(ROR id, p)] for each string: the records that it names. Each distinct string is done once."""
         u, at = unique(texts)
-        out = self.set_model.predict(list(zip(u, self.candidates(u, workers, pool))), batch_size, batch_tokens)
+        candidates = self.candidates(u, workers, pool)
+        out = self.set_model.predict(list(zip(u, candidates)), batch_size, batch_tokens)
         return [out[i] for i in at]
 
 
@@ -112,6 +127,7 @@ def main():
     ap.add_argument("--records", required=True, help="a records folder")
     ap.add_argument("--retriever", help="candidates, run: a retriever folder or Hub repository")
     ap.add_argument("--set-model", help="answer, run: a set-model folder or Hub repository")
+    ap.add_argument("--fast", metavar="DIR", help="run only: fast model folder with its retriever and reviewer")
     ap.add_argument("--text-field", default="text")
     ap.add_argument("--id-field", default="id")
     ap.add_argument("--k", type=int, default=32)
@@ -133,10 +149,20 @@ def main():
         ap.error("--resume needs an --out that is not gzip")
     if a.chunk_size < 1:
         ap.error("--chunk-size must be at least 1")
-    if a.mode != "answer" and not a.retriever:
-        ap.error("candidates and run need --retriever")
-    if a.mode != "candidates" and not a.set_model:
-        ap.error("answer and run need --set-model")
+    if a.fast:
+        if a.mode != "run":
+            ap.error("--fast requires run")
+        if a.retriever or a.set_model or a.record_vectors:
+            ap.error("--fast cannot be combined with --retriever, --set-model or --record-vectors")
+        if (a.k, a.lexical_k, a.cap, a.seed) != (32, 10, 42, 1363):
+            ap.error("--fast requires the default candidate settings and seed")
+        if (a.batch_size, a.batch_tokens) != (32, 65536):
+            ap.error("--fast requires the default batch settings")
+    else:
+        if a.mode != "answer" and not a.retriever:
+            ap.error("candidates and run need --retriever")
+        if a.mode != "candidates" and not a.set_model:
+            ap.error("answer and run need --set-model")
     done = complete_rows(a.out) if a.resume else 0
 
     if a.mode == "answer":
@@ -150,8 +176,12 @@ def main():
             pred = m.predict([(s, list(c)) for s, c in u], a.batch_size, a.batch_tokens)
             return [answer_row(r["id"], pred[i]) for r, i in zip(part, at)]
     else:
-        m = Matcher(a.records, a.retriever, a.set_model if a.mode == "run" else None, a.device, a.k, a.lexical_k,
-                    a.cap, a.seed, a.record_vectors, compile=not a.no_compile)
+        if a.fast:
+            from .fast import FastMatcher
+            m = FastMatcher(a.records, a.fast, a.device, compile=not a.no_compile)
+        else:
+            m = Matcher(a.records, a.retriever, a.set_model if a.mode == "run" else None, a.device, a.k, a.lexical_k,
+                        a.cap, a.seed, a.record_vectors, compile=not a.no_compile)
         rows = read_input(a.input, a.text_field, a.id_field, done)
         pool = m.lexical.pool(a.workers) if a.workers > 1 else contextlib.nullcontext()
 
@@ -160,7 +190,10 @@ def main():
             if a.mode == "candidates":
                 return [{"id": k, "text": s, "candidates": c}
                         for k, s, c in zip(keys, texts, m.candidates(texts, a.workers, pool))]
-            pred = m.match(texts, a.batch_size, a.workers, a.batch_tokens, pool)
+            if a.fast:
+                pred = m.match(texts, pool=pool)
+            else:
+                pred = m.match(texts, a.batch_size, a.workers, a.batch_tokens, pool)
             return [answer_row(k, p) for k, p in zip(keys, pred)]
 
     with pool as pool, open_text(a.out, "a" if a.resume else "w") as f:

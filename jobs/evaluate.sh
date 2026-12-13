@@ -13,7 +13,12 @@ source "$(dirname "$0")/lib.sh"
 
 : "${GOLD:?set GOLD}" "${ANSWERS:?set ANSWERS}"
 SCORES=${SCORES:-${ANSWERS%.jsonl}.scores.md}
-need "$GOLD" "$ANSWERS" "$RECORDS/manifest.json"
+need "$GOLD" "$ANSWERS"
+if [ "$RECORDS" = /dataset/data/ror_records ]; then
+    need "$RECORDS/train.jsonl" "$RECORDS/withdrawn.json" "$RECORDS/openalex_to_ror.json"
+else
+    need "$RECORDS/manifest.json"
+fi
 
 args=(--gold "$GOLD" --records "$RECORDS" --system "this run" "$ANSWERS")
 if [ -n "${REFERENCE:-}" ]; then

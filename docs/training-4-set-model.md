@@ -1,69 +1,79 @@
 # Training phase 4: the set model
 
-The set model selects the records that a string names. It reads the string and all its candidate records in one input, and gives each candidate the probability that the string names it. The answer is every candidate with p ≥ 0.5.
+The set model reads an affiliation string and its candidates together. It gives each candidate the probability (p) that the string names it. The answer contains each candidate with p ≥ 0.5.
 
-The released model is [ror-set-point-set-model-mmbert-base-mask](https://huggingface.co/adambuttrick/ror-set-point-set-model-mmbert-base-mask). It learns from the StartLux judgments of phase 1 and the candidates of the released retriever. Its training uses the mention mask, which removes some negatives from the loss (see [The mention mask](#the-mention-mask)).
+The [full-mode set model](https://huggingface.co/adambuttrick/ror-set-point-set-model-mmbert-base-mask) learns from the StartLux judgments and the candidates of the full-mode retriever. The [strict set model](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/tree/main/set_model) uses the retriever trained with the institution holdout. Both versions use the [mention mask](#the-mention-mask).
+
+[Phase 5](training-5-fast.md) starts from the strict set model. It trains a reviewer that reads shorter lists and uses a different cutoff. See the [comparison on four tests](institution-suite.md).
 
 ## The model
 
-1. The candidates are the retriever's top 32, then the lexical top 10 that are not already there (about 38 for each string). They are in a random order.
+1. Start with the retriever's top 32 records. Add any new records from the lexical top 10. Shuffle the list of about 38 candidates.
 2. The input is `[CLS] string [SEP] record 1 [SEP] record 2 [SEP] ...`. Each record is its `text` field.
 3. A linear layer gives a score to each candidate, from the mean of the token states of that candidate.
-4. Platt scaling changes each score into a probability: p = 1 / (1 + exp(-(a × score + b))).
+4. Platt scaling gives the probability p = 1 / (1 + exp(-(a × score + b))).
 
 | Property | Value |
 |---|---|
 | Base model | [jhu-clsp/mmBERT-base](https://huggingface.co/jhu-clsp/mmBERT-base), revision `c5955035435e2bf121cde7f3c8863ef52ff35d82` (MIT), 307M parameters |
-| Input | The string: up to 96 tokens. Each record: up to 64 tokens, fewer when the input would be longer than 3,072 tokens |
+| Input | Up to 96 tokens per string and 64 per record. The model shortens the records to keep the total at or below 3,072 tokens |
 | Format | The encoder in the transformers format (bf16), `head.safetensors`, the tokenizer and `set_model_config.json` |
 
-The model reads the candidates together. Thus it can learn rules that compare candidates. An example is the rule "label the hospital, but not the university in the hospital's name".
+The model can compare candidates. For example, it can select a hospital and omit a university that occurs only in the hospital's name.
 
 ## Training data
 
-The table gives the rows of the released set model (all labeled institutions, with all validation and test strings excluded).
+Use the same [training mode](evaluation.md#use-of-the-test-splits) as in [phase 3](training-3-retriever.md#procedure). The table gives the number of strings after [exclusions](training-1-data.md#strings-that-training-does-not-use).
 
-| Stage | Source | Strings | Candidates | Targets |
-|---|---|---:|---|---|
-| 1 | `teacher_judgments` train, without strings equal to an evaluation or test string | 195,892 | The retriever's top 32, then the records that the teacher judged and that are not in it (positives first), to a maximum of 42 | The teacher's p. 0 for records with no judgment |
-| 1 | `synthetic_non_latin` train | 133,749 | The retriever's top 32 | 1 for the labels, 0 for other records |
-| 2 | `affiliations` train and `openalex_sample` train | 20,170 | The retriever's top 32 and the lexical top 10 | 1 for the labels, 0 for other records |
+| Stage | Source | Full mode | Strict mode | Candidates | Targets |
+|---|---|---:|---:|---|---|
+| 1 | `teacher_judgments` train | 195,892 | 176,457 | Retriever top 32, then additional records the teacher judged, positives first. Limit 42 | Teacher p, or 0 for records without a judgment |
+| 1 | `synthetic_non_latin` train | 133,749 | 130,878 | Retriever top 32 | 1 for labels, 0 for other records |
+| 2 | Human labels | 20,170 | 16,268 | Retriever top 32 and lexical top 10 | 1 for labels, 0 for other records |
 
-- A label that is not among the candidates replaces a random candidate that is not a label (437 times). For stage 2 rows where this occurs, the build step also saves the raw candidate list without insertion (`c_raw`, `y_raw`, `missed`), so out-of-fold calibration scores the real candidate list.
-- Training strings that are equal, after normalization, to a validation or test string are not used (126 teacher, 217 labeled and 8 synthetic).
-- The retriever trained on these strings. Thus their candidate lists hold the labels more often than the lists of new strings. The replacement of missing labels makes sure that each label is a candidate in training.
-- The evaluation rows (`eval.jsonl.gz`) have the validation strings and their candidates, with no labels.
-- The stage 1 rows that have a candidate out of the loss have a field `m`: 1 for a candidate in the loss, 0 for a candidate out of the loss.
+Full mode uses `affiliations` train and `openalex_sample` train. Strict mode uses `affiliations_unseen_institutions` train. The latter split excludes all positive labels for the 1,255 held-out institutions.
+
+The retriever trained on these strings. It finds more of their labels than it finds for new strings. If a label is missing, the builder adds it. If the list is full, the label replaces a random candidate without a label. The full-mode builder inserted 437 labels. The strict builder inserted 315.
+
+For each such stage 2 row, the builder also saves the original candidates and targets (`c_raw`, `y_raw`) and the number of missed labels (`missed`). Calibration uses the original list. The validation rows in `eval.jsonl.gz` contain the strings and their candidates without labels.
 
 ## The mention mask
 
-The exclusion rule of phase 1 removes each teacher string that gives a held-out record p ≥ 0.5. It keeps the teacher strings that give a held-out record a lower p. Thus a held-out record can be a candidate in many stage 1 rows, but only as a negative, also when the string names it. Without a mask, the model learns that such a record is wrong.
+A teacher can give a held-out record a score below 0.5 even when the string names it. The model can then learn to reject a correct record. The mention mask reduces this risk.
 
-`build --mask-mentions` removes a candidate from the loss when these three conditions are true:
+With `--mask-mentions`, the builder excludes a candidate from the stage 1 loss when all three conditions apply.
 
 1. Its target is below 0.5.
-2. Its record is not a positive (a target of 0.5 or more) in any training row.
+2. No training row has a target of 0.5 or more for this record.
 3. The string mentions the record.
 
-A string mentions a record when it contains one of these:
+Only a name or acronym unique to one record counts as a mention. The builder checks names, labels and aliases after normalization.
 
-- A name, label or alias of the record, after normalization. For space-delimited scripts, it must occur as a full phrase of 6 or more characters; for space-free scripts (Han, kana, Hangul, Thai, Lao, Khmer, Burmese), it matches as a substring of 3 or more characters.
-- An acronym of the record as a whole word, with the same case. The acronym must have 3 or more characters.
+- In scripts that use spaces, the full phrase must have at least 6 characters.
+- In Han, kana, Hangul, Thai, Lao, Khmer or Burmese text, a substring of at least 3 characters can match.
+- An acronym must have at least 3 characters. The builder checks the whole word and its case.
 
-Only names and acronyms of exactly one record count. Thus a generic name, for example "Ministry of Health", is not a mention. A name occurrence inside a matched span of a gold record's name (for example "Universidade Federal do Rio Grande" in "Universidade Federal do Rio Grande do Norte") is not a mention, while a separate occurrence outside that span still counts. The mask applies to stage 1 rows only (stage 2 rows are human-labeled and stay unmasked, and `--strict` never masks held-out records separately from other zero-positive records).
+A name inside a longer labeled name does not count. For example, “Universidade Federal do Rio Grande” occurs inside “Universidade Federal do Rio Grande do Norte”. A separate occurrence elsewhere in the string still counts.
 
-| Rows | Rows with a candidate out of the loss | Candidates out of the loss |
+In a masked row, the field `m` gives 1 for each candidate in the loss and 0 for each excluded candidate. The builder applies the same rule to all records without positive training labels, including held-out records. Stage 2 uses human labels and has no mention mask.
+
+| Training stage | Rows with masked candidates | Masked candidates |
 |---|---:|---:|
-| Stage 1 (released model) | 10,120 | 10,442 |
-| Stage 2 (released model) | 0 | 0 |
+| Stage 1 (full mode) | 10,120 | 10,442 |
+| Stage 1 (strict mode) | 10,415 | 10,900 |
+| Stage 2 (both modes) | 0 | 0 |
 
-In the released model, these 10,442 candidates are on 1,946 records. In the held-out evaluation run (`--held-out` and `--strict`), the mask removes 10,900 candidates in 10,415 stage 1 rows across 2,115 records. The mask does not change any candidate whose record is a positive in a training row.
+The mask affects 1,946 distinct records in full mode and 2,115 in strict mode.
 
 ## Procedure
 
-The commands use the folders of phases 1 to 3 and `U=dataset/data/affiliations_unseen_institutions`.
+These commands use the strict retriever from [phase 3](training-3-retriever.md#procedure). Set the path to the split by institution.
 
-1. Make the rows:
+```sh
+U=dataset/data/affiliations_unseen_institutions
+```
+
+1. Make the rows.
 
    ```
    uv run python -m ror_set_point.training.set_model.build --records dataset/data/ror_records \
@@ -77,9 +87,11 @@ The commands use the folders of phases 1 to 3 and `U=dataset/data/affiliations_u
        --strict --mask-mentions --out set_data -v
    ```
 
-   Pass only validation splits to `--eval` and pass all test splits to `--exclude-texts` so no test strings leak into training and training runs do not score test splits. The `--eval` options must match phase 3 because `--retrieved` holds those search results. `--strict` leaves out synthetic strings that name a held-out record. Omit `--held-out` and `--strict` (and pass one or more splits to `--labelled`) to train a full-institution production model on all labeled institutions. `--mask-mentions` masks unlabelled mentions of zero-positive records in stage 1 (stage 2 is human-labeled and stays unmasked). Stage 2 folds hash the normalized string so duplicate strings never cross folds, and when any gold label is force-inserted, the raw un-inserted candidate list (`c_raw`, `y_raw`, `missed`) is saved so out-of-fold calibration and OOF metrics reflect the exact raw candidate lists.
+   Use the same `--labelled`, `--held-out`, `--strict`, `--eval` and `--exclude-texts` options as in phase 3. The file given to `--retrieved` must cover those training and validation queries. Keep test splits in `--exclude-texts` only.
 
-2. Do a smoke test:
+   For full mode, use the [full-mode options](training-3-retriever.md#procedure) and the corresponding search file. Keep `--mask-mentions` in both modes. Do not use the full-mode weights to measure unseen institutions.
+
+2. Run a short check.
 
    ```
    uv run python -m ror_set_point.training.set_model.train --data set_data --out set_model_smoke \
@@ -87,22 +99,22 @@ The commands use the folders of phases 1 to 3 and `U=dataset/data/affiliations_u
        --limit 3000 --steps1 40 --log-every 10
    ```
 
-3. Train the model:
+3. Train the model.
 
    ```
    uv run python -m ror_set_point.training.set_model.train --data set_data --out set_model \
        --base jhu-clsp/mmBERT-base --base-revision c5955035435e2bf121cde7f3c8863ef52ff35d82
    ```
 
-   `--stage1 FILE` writes the stage 1 weights to FILE. When FILE exists, the script reads the weights from it and does not train stage 1. The stage 1 rows and the stage 1 settings must be the same. If they are not, the script stops. Stage 1 rows have no lexical candidates. Thus runs that differ only in their lexical candidates, for example with another `--lexical-k`, can use the same stage 1. This saves 1.8 hours on an H200.
+   Use `--stage1 FILE` to save the stage 1 weights. If the file exists, the script checks the stage 1 rows and settings. It reuses the weights if both match. Otherwise, it stops. For example, changing only `--lexical-k` leaves stage 1 unchanged and saves about 1.8 hours on an H200.
 
-The training script does these steps in sequence:
+### Training sequence
 
-1. Stage 1: one epoch of the stage 1 rows.
-2. Stage 2, five times: start from the stage 1 weights, train on four folds of the labeled rows, and score the fifth fold. This gives an out-of-fold score for each candidate of each labeled string.
-3. Fit the calibration (a and b) on the out-of-fold scores.
-4. Stage 2 on all labeled rows, from the stage 1 weights. This is the final model.
-5. Answer the evaluation rows, and save the model.
+1. Train for one epoch on the stage 1 rows.
+2. Divide the labeled rows into five folds by the hash of each normalized string. Duplicate strings stay together. Start from the stage 1 weights and train on four folds. Score the remaining fold. Repeat until each fold has scores.
+3. Fit a and b on these out-of-fold scores.
+4. Start from the stage 1 weights again. Train on all labeled rows to get the final model.
+5. Score the validation rows and save the model.
 
 | Output | Content |
 |---|---|
@@ -118,8 +130,8 @@ The training script does these steps in sequence:
 | Setting | Value |
 |---|---|
 | Loss | Binary cross-entropy against the targets, over the real candidates that the mention mask keeps |
-| Stage 1 | 1 epoch (20,603 steps) at learning rate 2e-5 |
-| Stage 2 | 2 epochs at learning rate 1e-5, from the stage 1 weights. The final run has 2,522 steps |
+| Stage 1 | 1 epoch at learning rate 2e-5. Full mode takes 20,603 steps and strict mode takes 19,209 |
+| Stage 2 | 2 epochs at learning rate 1e-5. The final run takes 2,522 steps in full mode and 2,034 in strict mode |
 | Folds | 5, by the sha256 of the fold seed (20261022) and the normalized string |
 | Batch | 16 strings |
 | Optimizer | AdamW, weight decay 0.01 |
@@ -129,52 +141,59 @@ The training script does these steps in sequence:
 | Seed | 1363 |
 | Threshold | 0.5 |
 
-The calibration of the released model is a = 0.8189 and b = -0.1010. The fit used 762,445 unmasked out-of-fold candidates (83 missed gold links). On the out-of-fold answers, precision is 95.5, recall 94.1 and exact match 90.7.
+### Calibration
 
-On the out-of-fold candidates, p agrees with the frequency of correct candidates. For example, candidates with p from 0.35 to 0.5 have a mean p of 0.420, and 44.8% of them are correct. On the `affiliations` validation split, a new fit gives a = 0.830 and b = -0.233, and exact match is 92.8 at threshold 0.5, 92.7 at 0.4, 91.8 at 0.3 and 92.4 at 0.6.
+| Mode | a | b | Out-of-fold candidates | Missed links | Precision | Recall | Exact match |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Full | 0.8189 | −0.1010 | 762,445 | 83 | 95.5% | 94.1% | 90.7% |
+| Strict | 0.8097 | −0.0847 | 614,672 | 28 | 95.3% | 94.6% | 91.2% |
 
-For the held-out evaluation run (`--held-out` and `--strict`), calibration is a = 0.8097 and b = -0.0847 across 614,672 out-of-fold candidates (28 missed gold links), with out-of-fold precision 95.3, recall 94.6 and exact match 91.2.
+The full-mode values come from `evaluation/oof.jsonl.gz` and `evaluation/probabilities.jsonl.gz` in the model repository. In the range from 0.35 to 0.5, the mean p is 0.420. Of those candidates, 44.8% are correct.
 
-The values for the released model come from `evaluation/oof.jsonl.gz` and `evaluation/probabilities.jsonl.gz` in its repository.
+On `affiliations` validation, a separate fit gives a = 0.830 and b = −0.233. Exact match is 92.8% at a cutoff of 0.5. It is 92.7% at 0.4, 91.8% at 0.3 and 92.4% at 0.6.
 
 ## Hardware and time
 
-The released model trained on 1 × NVIDIA H200 in 3.3 hours (11,963 s). The training script answers 141 strings each second on that GPU, in padded batches. At inference, with packed batches and flash-attention, it answers 674 strings each second on `openalex_sample` test ([inference.md](inference.md#the-set-model-on-a-cuda-gpu)).
+The full-mode model trained on one NVIDIA H200 in 3.3 hours (11,963 s). The training script answers 141 strings per second in padded batches. With [packed batches and flash-attention](inference.md#the-set-model-on-a-cuda-gpu), the same model answers 674 strings per second on `openalex_sample` test.
 
 ## Evaluation
 
-Exact match, precision and recall in percent. The answers on the test splits come from `match run` on one NVIDIA H200. The answers on the validation splits come from the training run.
+The table gives exact match, precision and recall in percent. Test answers come from `match run` on one NVIDIA H200. Validation answers come from the training script with padded batches. The [fast matcher comparison](institution-suite.md) uses packed batches and the strict set model for all four tests.
 
 | Split | Strings | System | Exact match | Precision | Recall |
 |---|---:|---|---:|---:|---:|
 | `affiliations` test | 1,947 | Baseline, all | 86.1 | 96.1 | 88.1 |
-|  |  | Released model | 92.8 | 96.3 | 95.0 |
+|  |  | Full mode | 92.8 | 96.3 | 95.0 |
 | `affiliations` validation | 1,947 | Baseline, unseen split | 85.7 | 94.7 | 87.4 |
-|  |  | Released model | 92.8 | 96.0 | 95.0 |
+|  |  | Full mode | 92.8 | 96.0 | 95.0 |
 | `affiliations_unseen_institutions` test | 1,957 | Baseline, unseen split | 79.2 | 93.6 | 85.1 |
-|  |  | Held-out run | 85.2 | 95.4 | 88.1 |
+|  |  | Strict mode | 85.2 | 95.4 | 88.1 |
 | `affiliations_unseen_institutions` validation | 1,914 | Baseline, unseen split | 75.0 | 94.8 | 84.8 |
-|  |  | Held-out run | 81.1 | 96.8 | 87.3 |
+|  |  | Strict mode | 81.1 | 96.8 | 87.3 |
 
-On the 1,255 held-out institutions, recall is 90.2 micro (89.9 macro) for the held-out run against 86.3 micro (84.8 macro) for the baseline on the test split (1,755 links). On the validation split (1,844 links), recall is 87.6 micro (89.2 macro) against 84.9 for the baseline.
+For the 1,755 test links to held-out institutions, strict mode gives 90.2% micro recall and 89.9% macro recall. The baseline gives 86.3% and 84.8%. For the 1,844 validation links, training-time recall is 87.6% micro and 89.2% macro. The baseline gives 84.9% micro recall.
 
-[evaluation.md](evaluation.md) gives the results on `datacite` and `openalex_sample`.
+[Evaluation](evaluation.md) also gives results for `datacite` and `openalex_sample`.
 
-The released set-model repository holds the training folder (`training_data/`), which `train` reads as it is. It also holds the outputs of the training run in `evaluation/`: `calibration.json`, `oof.jsonl.gz`, `probabilities.jsonl.gz`, and the answers on `affiliations_validation` in `predictions/`. The answers on `affiliations_test`, `datacite_test` and `openalex_sample_test`, from `match run`, are in `evaluation/predictions/<set>.jsonl`, and their candidates are in `evaluation/candidates/<set>.jsonl.gz`.
+### Model files
+
+The full-mode repository contains the complete training folder (`training_data/`). The command `train` reads this folder directly. Its `evaluation/` folder contains the calibration, out-of-fold scores, probabilities and validation predictions. The test answers are in `evaluation/predictions/<set>.jsonl`. Their candidate lists are in `evaluation/candidates/<set>.jsonl.gz`.
+
+The [fast matcher repository](https://huggingface.co/adambuttrick/ror-set-point-matching-fast) contains the strict weights in `set_model/`. The folder `training_data/set_data/` contains the two training files and their manifest. The file `training_data/set_model/oof.jsonl.gz` contains out-of-fold scores. These files support [phase 5](training-5-fast.md). To train the strict set model again, build the complete data folder in step 1.
 
 ## Variants
 
 | Variant | Options | Parameters | Training time | Strings each second (padded, in training) |
 |---|---|---:|---|---:|
-| Released (mmBERT-base, with the mask) | All labeled institutions, stage 1 `--mask-mentions` | 307M | 3.3 hours | 141 |
-| Held-out run (mmBERT-base, with the mask) | `--held-out`, `--strict`, stage 1 `--mask-mentions` | 307M | 2.9 hours | 123 |
+| Full mode (mmBERT-base, with the mask) | All labeled institutions, stage 1 `--mask-mentions` | 307M | 3.3 hours | 141 |
+| Strict mode (mmBERT-base, with the mask) | `--held-out`, `--strict`, stage 1 `--mask-mentions` | 307M | 2.9 hours | 123 |
 | Jev teacher ([ror-set-point-set-model-mmbert-base-openalex-jev-distill](https://huggingface.co/adambuttrick/ror-set-point-set-model-mmbert-base-openalex-jev-distill)) | Earlier held-out run from Jev's judgments and the search results of the Jev retriever (see below) | 307M | 2.8 hours | 128 |
 
 All times are on 1 × NVIDIA H200.
 
-The Jev variant learns from the judgments of Jev, the teacher of openalex-affiliation-matcher v3.0.0, in phases 3 and 4. Its candidates come from the Jev retriever of [phase 3](training-3-retriever.md#variants). The lexical candidates of its stage 2 rows come from an index that reads the institutions file of openalex-affiliation-matcher v3.0.0 and adds a bonus for the works count. The other settings are the same as for the released model.
+The Jev variant learns from the judgments of Jev, the teacher of openalex-affiliation-matcher v3.0.0, in phases 3 and 4. Its candidates come from the Jev retriever of [phase 3](training-3-retriever.md#variants). The lexical candidates of its stage 2 rows come from an index that reads the institutions file of openalex-affiliation-matcher v3.0.0 and adds a bonus for the works count. The other settings match the original strict run.
 
-Over 4 seeds, with answers from `match run`, the mean exact match of the Jev variant is 75.6 on the `affiliations_unseen_institutions` validation split and 91.1 on the `affiliations` validation split. With the same seeds, the procedure of the released model gets 81.0 and 91.6. The repository of the variant holds its answers on the test splits.
+Over 4 seeds, with answers from `match run`, the mean exact match of the Jev variant is 75.6 on the `affiliations_unseen_institutions` validation split and 91.1 on the `affiliations` validation split. With the same seeds, the StartLux procedure in strict mode gives 81.0 and 91.6. The repository of the variant holds its answers on the test splits.
 
 ## Limitations
 

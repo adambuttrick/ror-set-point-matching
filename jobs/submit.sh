@@ -3,13 +3,13 @@
 #
 #   jobs/submit.sh STEP [OPTIONS OF hf jobs run]
 #
-# STEP is ror_data, index, match, evaluate, pipeline, verify, relabel or train (a script in jobs/). The options go to hf jobs run,
+# STEP is a script in jobs/, for example match, institution_eval, evaluate or train. The options go to hf jobs run,
 # for example --flavor h200 --timeout 2h --detach -e INPUT=... . This script adds:
 #
 #   -v <a copy of the code>:/code          src, jobs, tests, pyproject.toml, uv.lock, README.md and .python-version
 #   -v hf://buckets/$BUCKET:/bucket        the outputs (read and write)
 #   -v hf://datasets/$DATASET:/dataset     the dataset (read only)
-#   --secrets HF_TOKEN                     the models and the dataset are private
+#   --secrets HF_TOKEN                     access the job inputs and output bucket
 #
 # Environment: BUCKET (default adambuttrick/ror-set-point-matching-jobs), DATASET
 # (default adambuttrick/ror-set-point-matching-train-validation-test), IMAGE (default

@@ -50,7 +50,9 @@ class SetModel(torch.nn.Module):
         """The score of each candidate of a packed batch (Packer.pack). The head is linear, so the score of a
         candidate is the mean over its tokens of head(token state)."""
         h = self.encode_packed(ids, cu_seqlens, max_seqlen)
-        t = h.float() @ self.head.weight[0].float()
+        # Keep the head and its accumulation in fp32 even when training the encoder under bf16 autocast.
+        with torch.autocast(device_type=ids.device.type, enabled=False):
+            t = h.float() @ self.head.weight[0].float()
         sums = torch.zeros(len(cnt) + 1, device=ids.device).index_add_(0, cand, t)
         return sums[:-1] / cnt + self.head.bias.float()
 
@@ -222,10 +224,9 @@ def token_batches(lengths, order, batch_tokens):
 
 
 @torch.no_grad()
-def packed_scores(model, packer, items, device, batch_tokens=65536):
-    """As scores, with packed batches of up to batch_tokens tokens (model.forward_packed), in the dtype of the
-    model's weights. The CPU makes the next batch while the GPU runs the last one, and the scores stay on the GPU to
-    the end."""
+def _packed_logits(model, packer, items, device, batch_tokens):
+    """Item indices, candidate counts and flat logits, all in batch order. The CPU makes the next batch while
+    the GPU runs the last one, and the scores stay on the GPU to the end."""
     model.eval()
     p = packer.plan(items)
     order = [i for i in np.argsort(-p.length, kind="stable").tolist() if p.n[i]]
@@ -237,12 +238,19 @@ def packed_scores(model, packer, items, device, batch_tokens=65536):
         ids, cand, cnt, cu = ((torch.from_numpy(x).pin_memory() if pin else torch.from_numpy(x))
                               .to(device, non_blocking=True) for x in (ids, cand, cnt, cu))
         z.append(model.forward_packed(ids, cand, cnt, cu, m))
-    z = torch.cat(z).cpu().tolist() if z else []
+    return order, p.n[order], torch.cat(z).cpu() if z else torch.empty(0)
+
+
+def packed_scores(model, packer, items, device, batch_tokens=65536):
+    """As scores, with packed batches of up to batch_tokens tokens (model.forward_packed), in the dtype of the
+    model's weights."""
+    order, n, logits = _packed_logits(model, packer, items, device, batch_tokens)
+    z = logits.tolist()
     out = [[] for _ in items]
     at = 0
-    for i in itertools.chain.from_iterable(batches):
-        out[i] = [round(v, 4) for v in z[at:at + p.n[i]]]
-        at += p.n[i]
+    for i, count in zip(order, n.tolist()):
+        out[i] = [round(v, 4) for v in z[at:at + count]]
+        at += count
     return out
 
 
@@ -304,4 +312,23 @@ class SetMatcher:
     def predict(self, items, batch_size=32, batch_tokens=65536):
         """items: [(string, [candidate ROR ids])]. Returns the named records [(ROR id, p)] of each item."""
         t = self.cfg["threshold"]
-        return [[(x, p) for x, p in row if p >= t] for row in self.probabilities(items, batch_size, batch_tokens)]
+        a, b = self.cfg["calibration"]["a"], self.cfg["calibration"]["b"]
+        # With the released calibration, scores <= -1 are below threshold (about 97% of candidates).
+        # Both rounds and the sigmoid are monotone. Check this bound before skipping any work, and
+        # keep the original path if even evaluating the bound would overflow exp().
+        if not (self.packed and a > 0 and a - b < 700 and calibrate(-1, a, b) < t):
+            return [[(x, p) for x, p in row if p >= t] for row in self.probabilities(items, batch_size, batch_tokens)]
+
+        order, n, logits = _packed_logits(self.model, self.packer, items, self.device, batch_tokens)
+        z = logits.numpy()
+        keep = np.flatnonzero(z > -1)
+        ends = np.cumsum(n)
+        rows = np.searchsorted(ends, keep, side="right")
+        cols = keep - (ends[rows] - n[rows])
+        out = [[] for _ in items]
+        for row, col, v in zip(rows.tolist(), cols.tolist(), z[keep].tolist()):
+            p = calibrate(round(v, 4), a, b)
+            if p >= t:
+                i = order[row]
+                out[i].append((items[i][1][col], p))
+        return out

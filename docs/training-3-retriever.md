@@ -1,8 +1,11 @@
 # Training phase 3: the retriever
 
-The retriever finds candidate ROR records for an affiliation string. It is a dual encoder: one shared encoder changes strings and record texts into vectors of length 1. A high dot product means a good candidate. The matcher keeps the top 32 records of all 143,284.
+The retriever finds candidate ROR records for an affiliation string. One shared encoder converts strings and record texts into vectors of length 1. The retriever selects the 32 records with the highest dot products from 143,284 records.
 
-The released model is [ror-set-point-retriever-e5-base](https://huggingface.co/adambuttrick/ror-set-point-retriever-e5-base). It learns from the StartLux judgments of phase 1.
+Two versions use the StartLux judgments from [phase 1](training-1-data.md).
+
+- The [full-mode retriever](https://huggingface.co/adambuttrick/ror-set-point-retriever-e5-base) learns from the ordinary Affiliations and OpenAlex training splits.
+- The [strict retriever](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/tree/main/retriever) learns from the split by institution. The fast matcher and its strict reference use this retriever. See the [test comparison](institution-suite.md).
 
 ## The model
 
@@ -11,38 +14,48 @@ The released model is [ror-set-point-retriever-e5-base](https://huggingface.co/a
 | Base model | [intfloat/multilingual-e5-base](https://huggingface.co/intfloat/multilingual-e5-base), revision `d128750597153bb5987e10b1c3493a34e5a4502a` (MIT) |
 | Pooling | Mean of the token states, then length 1 |
 | Prompts | `query: ` for strings, `passage: ` for record texts |
-| Input | Record texts: 128 tokens. Strings: 96 tokens in training, 512 tokens in search |
+| Input | 128 tokens per record. Up to 96 tokens per string in training and 512 in search |
 | Format | A sentence-transformers model in fp16, with the prompts `query` and `passage` |
 
 Long strings often name several organizations. The longer limit in search lets the model read all of them.
 
 ## Training data
 
-The table gives the rows of the released retriever (all labeled institutions, with all validation and test strings excluded).
+The [training mode](evaluation.md#use-of-the-test-splits) controls which strings the builder excludes. The counts below include only the remaining rows.
 
-| Part | Source | Hard negatives | Rows |
-|---|---|---|---:|
-| Teacher | `teacher_judgments` train, without strings equal to an evaluation or test string (195,892 strings). One row for each record with p ≥ 0.5 | The records of the same string with p < 0.1. 42,948 strings have no positive and give no row | 188,415 |
-| Labeled | `affiliations` train and `openalex_sample` train (20,170 strings). Each link is used 3 times | The lexical top 10 that are not labels. `--labelled-negatives` gives other candidates from a file | 67,194 |
-| Synthetic | `synthetic_non_latin` (133,749 strings) | Mined with a first retriever (see the procedure) | 140,177 |
+| Source | How the builder makes rows | Full mode | Strict mode |
+|---|---|---:|---:|
+| Teacher | One row per record with p ≥ 0.5 in `teacher_judgments`. Hard negatives have p < 0.1 for that string | 188,415 | 158,087 |
+| Human labels | Three rows per correct link. Hard negatives come from the lexical top 10 after the builder removes the labels | 67,194 | 49,374 |
+| Synthetic | One row per label in `synthetic_non_latin`. The first retriever finds the hard negatives | 140,177 | 136,180 |
+| Total | | 395,786 | 343,641 |
 
-The held-out evaluation run (`--held-out` and `--strict`, using `affiliations_unseen_institutions` train) has 343,641 rows: 158,087 teacher, 49,374 labeled and 136,180 synthetic.
+In full mode, the inputs contain 195,892 teacher strings, 20,170 human-labeled strings and 133,749 synthetic strings. In strict mode, the counts are 176,457, 16,268 and 130,878. In each mode, 42,948 teacher strings have no positive and give no training row.
 
-In each step, each string has its positive record and 3 hard negatives. Training draws the 3 at random from the hard negatives of the row. When the row has fewer than 3, random records fill the list. All other records of the batch are also negatives, except the other labels of the string.
+A hard negative is a plausible candidate that lacks a positive label. Each training row has one positive record. Training draws 3 hard negatives at random for each row. Random records fill any empty places. Other records in the batch also serve as negatives, except for the string's other labels. Use `--labelled-negatives` to supply candidates for the human-labeled rows from a file.
 
 ## Procedure
 
-The procedure trains two retrievers. The first one has no synthetic strings. Its search gives the hard negatives for the synthetic strings. The second one is the released model.
+The first retriever trains without synthetic strings. It finds the hard negatives for the synthetic strings. The second retriever trains on all three sources.
 
-The commands use the dataset (in the folder `dataset`). They also use this shell variable:
+The commands below use **strict mode**. Download the dataset into `dataset`. Set the path to the split by institution.
 
-```
+```sh
 U=dataset/data/affiliations_unseen_institutions
 ```
 
-The `--eval` options name the validation splits to search. `--exclude-texts` names additional splits (such as test splits) whose strings are excluded from training without writing them into `queries.jsonl.gz`. Omit `--held-out` (and `--strict`) to train a full-institution production model on all labeled institutions.
+Use `--eval` only for validation splits. The builder excludes these strings from training and writes them to `queries.jsonl.gz`. Use `--exclude-texts` for the test splits. The builder excludes their strings and writes no queries for them. Keep the same settings for both retrievers and [phase 4](training-4-set-model.md).
 
-1. Make the data for the first retriever:
+For **full mode**, use [the training job](../jobs/train.sh) with `MODE=full`. For a manual build, change these options in steps 1 and 5 and in phase 4.
+
+- Use `--labelled dataset/data/affiliations/train.jsonl dataset/data/openalex_sample/train.jsonl`.
+- Remove `--held-out` and its path. Remove `--strict`.
+- Keep only the `affiliations_validation` entry for `--eval`.
+- Remove `$U/test.jsonl` from `--exclude-texts`. Keep the other three test paths.
+
+The ordinary training pool includes unseen validation and test strings. Do not use a full-mode retriever for the unseen evaluation.
+
+1. Make the data for the first retriever.
 
    ```
    uv run python -m ror_set_point.training.retriever.build --records dataset/data/ror_records \
@@ -55,14 +68,14 @@ The `--eval` options name the validation splits to search. `--exclude-texts` nam
        --out retriever_data_first
    ```
 
-2. Train the first retriever:
+2. Train the first retriever.
 
    ```
    uv run python -m ror_set_point.training.retriever.train --data retriever_data_first --out retriever_first \
        --base-revision d128750597153bb5987e10b1c3493a34e5a4502a --k 0 --no-gradient-checkpointing
    ```
 
-3. Search the synthetic strings with the first retriever. Keep the top 64 records and the score of each label:
+3. Search the synthetic strings with the first retriever. Keep the top 64 records and the score of each label.
 
    ```
    uv run python -m ror_set_point.inference.retriever --model retriever_first/model --records dataset/data/ror_records \
@@ -70,23 +83,23 @@ The `--eval` options name the validation splits to search. `--exclude-texts` nam
        --k 64 --out synthetic_top64.jsonl.gz
    ```
 
-4. Mine the hard negatives:
+4. Mine the hard negatives.
 
    ```
    uv run python -m ror_set_point.training.retriever.mine --synthetic dataset/data/synthetic_non_latin/train.jsonl \
        --records dataset/data/ror_records --search synthetic_top64.jsonl.gz --out mined.jsonl.gz -v
    ```
 
-   The step reads the 64 records of each synthetic string in rank order. It drops these records:
+   The script reads the 64 records for each synthetic string in rank order. It removes the following records.
 
-   - the labels of the string;
-   - each record that is related to a label (parent, child, related, predecessor or successor);
-   - each record with the same name as the source record;
-   - each record with a score of 0.95 × the score of the source record, or more. These records are probably named by the string, but have no label.
+   - The labels of the string.
+   - Records related to a label (parent, child, related, predecessor or successor).
+   - Records with the same name as the source record.
+   - Records with at least 95% of the source record's score. The string can name one of these records without a label.
 
    The first 10 records that remain are the negatives.
 
-5. Make the data for the second retriever:
+5. Make the data for the second retriever.
 
    ```
    uv run python -m ror_set_point.training.retriever.build --records dataset/data/ror_records \
@@ -100,16 +113,16 @@ The `--eval` options name the validation splits to search. `--exclude-texts` nam
        --out retriever_data
    ```
 
-   With `--strict`, held-out records are excluded from synthetic positives only (never from negatives, so held-out records are not shielded relative to other zero-positive records). `--labelled` accepts one or more labeled splits and resolves withdrawn ROR IDs automatically.
+   With `--strict`, the builder excludes synthetic strings with a held-out label. Held-out records can still serve as negatives. The builder resolves withdrawn ROR IDs in the labeled splits.
 
-6. Train the second retriever. The script then searches every query of the data folder and writes the top 64 records of each to `retriever/topk.jsonl.gz`. Phase 4 reads this file.
+6. Train the second retriever. The script searches every query in the data folder. It writes the top 64 records for each query to `retriever/topk.jsonl.gz`. Phase 4 reads this file.
 
    ```
    uv run python -m ror_set_point.training.retriever.train --data retriever_data --out retriever \
        --base-revision d128750597153bb5987e10b1c3493a34e5a4502a --no-gradient-checkpointing
    ```
 
-Before a full run, do a smoke test with `--limit 3000 --steps 20 --log-every 5`.
+For a short check, use `--limit 3000 --steps 20 --log-every 5` with `train`. Use a separate output folder for this check.
 
 The training script saves the model, loads it again, and compares its vectors with the vectors of the training encoder. `summary.json` gives the smallest cosine (`reload_check`). It must be near 1.
 
@@ -119,7 +132,7 @@ The training script saves the model, loads it again, and compares its vectors wi
 |---|---|
 | Loss | InfoNCE at temperature 0.02 over all records of the batch |
 | Batch | 128 strings, each with 1 positive and 3 hard negatives |
-| Epochs | 1 (3,092 steps for the released model) |
+| Epochs | 1 (3,092 steps in full mode or 2,684 in strict mode) |
 | Optimizer | AdamW, learning rate 2e-5, weight decay 0.01 |
 | Schedule | Linear warm-up for 5% of the steps, then linear decay |
 | Precision | bf16 autocast |
@@ -132,22 +145,23 @@ Gradient checkpointing (on by default) saves memory. The H200 does not need it, 
 
 | Model | Rows | Steps | Hardware | Training time |
 |---|---:|---:|---|---|
-| First retriever | 255,609 | 1,996 | 1 × NVIDIA H200 | 10 minutes |
-| Released retriever | 395,786 | 3,092 | 1 × NVIDIA H200 | 15 minutes |
+| First retriever, full mode | 255,609 | 1,996 | 1 × NVIDIA H200 | 10 minutes |
+| Second retriever, full mode | 395,786 | 3,092 | 1 × NVIDIA H200 | 15 minutes |
+| Second retriever, strict mode | 343,641 | 2,684 | 1 × NVIDIA H200 | 767 seconds |
 
-The search of all 143,284 records and about 352,000 strings takes less than 2 minutes on the same GPU. All six steps take about 30 minutes on 1 × NVIDIA H200.
+In full mode, the search covers 143,284 records and about 352,000 strings in less than 2 minutes. All six steps take about 30 minutes on one H200.
 
 ## Evaluation
 
-Measure the recall of the candidates with `ror_set_point.evaluation.recall` (see [evaluation.md](evaluation.md)):
+Check [candidate recall](evaluation.md) on the strict validation split. Use the search results from step 6.
 
-```
-uv run python -m ror_set_point.evaluation.recall --gold dataset/data/affiliations/test.jsonl \
-    --records dataset/data/ror_records --candidates retriever search/topk_test_splits.jsonl.gz \
-    --set affiliations_test --lexical
+```sh
+uv run python -m ror_set_point.evaluation.recall --gold "$U/validation.jsonl" \
+    --records dataset/data/ror_records --candidates retriever retriever/topk.jsonl.gz \
+    --set unseen_validation --lexical
 ```
 
-Recall of gold links in percent for the released retriever (`search/topk_test_splits.jsonl.gz`):
+The next table gives recall in percent for the full-mode retriever. The file `search/topk_test_splits.jsonl.gz` in its model repository contains these candidate lists.
 
 | Split | Strings | Lexical top 10 | Retriever top 32 | Retriever top 32 + lexical top 10 |
 |---|---:|---:|---:|---:|
@@ -155,31 +169,31 @@ Recall of gold links in percent for the released retriever (`search/topk_test_sp
 | `datacite` test | 3,000 | 96.6 | 99.9 | 99.9 |
 | `openalex_sample` test | 40,000 | 86.4 | 99.0 | 99.2 |
 
-For the held-out evaluation run (`--held-out` and `--strict`), recall on `affiliations_unseen_institutions` test (1,957 strings, 2,620 links) is:
+The strict run uses `affiliations_unseen_institutions` test (1,957 strings and 2,620 links). The table gives recall in percent.
 
 | Candidates | Records for each string | All links | Known | New | Non-Latin strings | Held out |
 |---|---:|---:|---:|---:|---:|---:|
 | Lexical top 10 | 8.9 | 82.5 | 74.3 | 86.0 | 76.3 | 86.6 |
-| Held-out retriever top 1 | 1.0 | 59.6 | 36.0 | 69.7 | 76.7 | 71.2 |
-| Held-out retriever top 10 | 10.0 | 94.2 | 89.6 | 96.2 | 96.6 | 96.8 |
-| Held-out retriever top 32 | 32.0 | 96.7 | 94.0 | 97.8 | 98.3 | 98.3 |
-| Held-out retriever top 64 | 64.0 | 97.7 | 95.3 | 98.8 | 99.2 | 99.2 |
-| Held-out retriever top 32 + lexical top 10 | 37.8 | 97.7 | 96.1 | 98.4 | 98.3 | 98.9 |
+| Strict retriever top 1 | 1.0 | 59.6 | 36.0 | 69.7 | 76.7 | 71.2 |
+| Strict retriever top 10 | 10.0 | 94.2 | 89.6 | 96.2 | 96.6 | 96.8 |
+| Strict retriever top 32 | 32.0 | 96.7 | 94.0 | 97.8 | 98.3 | 98.3 |
+| Strict retriever top 64 | 64.0 | 97.7 | 95.3 | 98.8 | 99.2 | 99.2 |
+| Strict retriever top 32 + lexical top 10 | 37.8 | 97.7 | 96.1 | 98.4 | 98.3 | 98.9 |
 | The candidates of the baseline (lexical, dense, acronym and alias generators) | 18.0 | 94.6 | 95.6 | 94.3 | 85.2 | 95.7 |
 
-On `affiliations_unseen_institutions` validation (which contains all 272 links to CNRS), recall of the held-out retriever is 95.4 at top 32 and 97.1 for top 32 + lexical top 10. The candidates hold 243 of the 272 links to CNRS.
+On `affiliations_unseen_institutions` validation, the strict retriever finds 95.4% of the correct links at 32 records. Adding the lexical top 10 increases recall to 97.1%. The combined candidates contain 243 of 272 links to CNRS.
 
 ## Variants
 
 Each variant has its own model repository. The table gives the recall of the top 32 records, in percent.
 
-| Variant | Change to the procedure | `affiliations_unseen_institutions` test: all links | Known | New | Non-Latin strings | `affiliations` test | `openalex_sample` test |
+| Variant | Change to the procedure | All links on `affiliations_unseen_institutions` test | Known | New | Non-Latin strings | `affiliations` test | `openalex_sample` test |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Released (`ror-set-point-retriever-e5-base`) | All labeled institutions |  |  |  |  | 99.0 | 99.0 |
-| Held-out run (StartLux teacher) | `--held-out` and `--strict` | 96.7 | 94.0 | 97.8 | 98.3 |  |  |
+| Full mode (`ror-set-point-retriever-e5-base`) | All labeled institutions |  |  |  |  | 99.0 | 99.0 |
+| Strict mode (StartLux teacher) | `--held-out` and `--strict` | 96.7 | 94.0 | 97.8 | 98.3 |  |  |
 | Jev teacher (`-openalex-jev-distill`) | Jev's judgments, held-out split (see below) | 96.3 | 93.7 | 97.2 | 97.9 | 98.7 | 98.6 |
 
-The Jev variant learns from the judgments of Jev, the teacher of openalex-affiliation-matcher v3.0.0: the `teacher_judgments` config of the variant dataset `-openalex-jev-distill` ([phase 1](training-1-data.md#check-the-result)). Its rows differ from the rows that this code makes from that config in these ways:
+The Jev variant uses the `teacher_judgments` configuration of the variant dataset `-openalex-jev-distill` ([phase 1](training-1-data.md#check-the-result)). Jev is the teacher of openalex-affiliation-matcher v3.0.0. Three differences affect the training rows.
 
 - The hard negatives of the labeled strings are the candidates of the baseline matcher (its lexical, dense, acronym and alias generators). Give such candidates to `build` with `--labelled-negatives` (rows `{id, ror_ids}`).
 - The rows contain 8 strings (4 labeled and 4 synthetic) that are equal to `affiliations` validation strings. This code removes them.
@@ -189,8 +203,8 @@ With the same candidates and negatives, `build` makes the rows of the Jev varian
 
 ## Files of the released models
 
-The repository of the released retriever holds the training folder (`training_data/`), as `build` writes it. `train` reads this folder as it is. The repository also holds a search output (`search/topk.jsonl.gz`) in the format that `train` writes. It covers every query, with 64 records for each. Phase 4 reads it with `--retrieved`.
+The full-mode retriever repository contains the complete training folder (`training_data/`). The command `train` reads this folder directly. The file `search/topk.jsonl.gz` contains the top 64 records for each query. Phase 4 reads this file with `--retrieved`.
 
-The query sets of the released retriever are `teacher`, `labelled`, `synthetic` and `affiliations_validation`. `search/topk_test_splits.jsonl.gz` holds the test splits `affiliations_test`, `datacite_test` and `openalex_sample_test`, with 64 records for each string.
+The query sets are `teacher`, `labelled`, `synthetic` and `affiliations_validation`. The file `search/topk_test_splits.jsonl.gz` covers `affiliations_test`, `datacite_test` and `openalex_sample_test`.
 
-The training folders of the released retriever come from steps 1 to 6, with the outputs of phases 1 and 2 in the dataset. Steps 2, 3 and 6 run on a GPU. Thus another run can give slightly different negatives in step 4, and a slightly different model.
+The [fast matcher repository](https://huggingface.co/adambuttrick/ror-set-point-matching-fast) contains the strict retriever in `retriever/`. The folder `training_data/retriever_data/` contains its training rows and manifest. [Phase 5](training-5-fast.md) uses these files to check the training inputs. To build a complete strict training folder, follow steps 1 to 6. GPU runs can give slightly different hard negatives and weights.

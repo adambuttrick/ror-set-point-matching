@@ -38,6 +38,7 @@ ID. Thus the order does not depend on the order of the records in the folder, an
     ix.top("Dept. of Physics, Univ. of Tokyo, Japan", 10)    # -> [ROR ID, ...]
 """
 import hashlib
+import itertools
 import math
 import multiprocessing
 import re
@@ -128,6 +129,23 @@ def _top_part(args):
     return [_index.top(s, k) for s in texts]
 
 
+def _index_part(args):
+    texts, k = args
+    # Respect custom rankings and the original slice semantics for negative limits.
+    if getattr(_index.ranked, "__func__", None) is not LexicalIndex.ranked or k < 0:
+        return [_index.ranked(s)[:k] for s in texts]
+    k = min(k, 100)
+    bits = np.zeros(len(_index.vocab), dtype=np.uint32)
+    out = []
+    for s in texts:
+        ids = [n for n, _ in _index.lexical(s, k=k, window_bits=bits)]
+        # Every name match scores at least 0.5. Only unused positions can go to acronyms (0.4).
+        if len(ids) < k:
+            ids = list(dict.fromkeys(ids + _index.acronyms(s, per=10)))[:k]
+        out.append(ids)
+    return out
+
+
 class LexicalIndex:
     def __init__(self, records):
         """records: a records folder. The index holds the names, acronyms and places of its records."""
@@ -187,7 +205,7 @@ class LexicalIndex:
         self.var_tok, self.var_start, self.var_len = tok.astype(np.int32), start, length
         self.df, self.idf_of, self.cut = df, idf, cut
 
-    def screen(self, wins, gather_df=20000):
+    def screen(self, wins, gather_df=20000, window_bits=None):
         """The (window number, variant number) pairs that can pass the tests of lexical(): the window holds one of
         the variant's prefix tokens and one of its tokens with at most gather_df variants, and the matched IDF is
         at least the variant's cut. wins: the token set of each window."""
@@ -202,9 +220,17 @@ class LexicalIndex:
         length = self.var_len[v]
         tok = self.var_tok[ranges(self.var_start[v], length)]
         pair = np.repeat(np.arange(len(v)), length)
-        keys = np.sort(j * len(self.vocab) + u)
-        key = win[pair] * len(self.vocab) + tok
-        hit = keys[np.minimum(np.searchsorted(keys, key), len(keys) - 1)] == key
+        if window_bits is not None and len(wins) <= 32:
+            # The index worker reuses one bit per window for each vocabulary token. A token
+            # can occur in several windows. Clear just the touched entries before the next text.
+            flags = 1 << np.arange(len(wins), dtype=np.uint32)
+            np.bitwise_or.at(window_bits, u, flags[j])
+            hit = (window_bits[tok] & flags[win[pair]]) != 0
+            window_bits[u] = 0
+        else:
+            keys = np.sort(j * len(self.vocab) + u)
+            key = win[pair] * len(self.vocab) + tok
+            hit = keys[np.minimum(np.searchsorted(keys, key), len(keys) - 1)] == key
         p, t = pair[hit], tok[hit]
         got = np.bincount(p, weights=self.idf_of[t], minlength=len(v))
         gathered = np.bincount(p, weights=self.df[t] <= gather_df, minlength=len(v)) > 0
@@ -219,12 +245,12 @@ class LexicalIndex:
         ROR ID."""
         return hashlib.blake2b(f"{s}\0{self.ror_ids[n]}".encode(), digest_size=8).digest()
 
-    def lexical(self, s, k=25, gather_df=20000):
+    def lexical(self, s, k=25, gather_df=20000, *, window_bits=None):
         """[(record number, score)]: the best name-coverage score of each record, plus a bonus when the string
         names one of its cities or countries. Records with the same score are in the order of tie()."""
         scores = defaultdict(float)
         wins = [set(self.tok.tokens(win)) for win in segments(s)]
-        for j, vi in self.screen(wins, gather_df):
+        for j, vi in self.screen(wins, gather_df, window_bits):
             T = wins[j]
             n, t = self.variants[vi]
             tot = sum(self.idf.get(w, 0) for w in t)
@@ -275,5 +301,14 @@ class LexicalIndex:
                 return [self.top(s, k) for s in texts]
             with self.pool(workers) as pool:
                 return self.top_many(texts, k, chunk=chunk, pool=pool)
-        parts = pool.imap(_top_part, [(texts[i:i + chunk], k) for i in range(0, len(texts), chunk)])
-        return [x for part in parts for x in part]
+        return list(self.submit(texts, k, pool, chunk))
+
+    def submit(self, texts, k, pool, chunk=256):
+        """Start lexical search now. Consume the ordered results while the pool is open."""
+        tasks = ((texts[i:i + chunk], k) for i in range(0, len(texts), chunk))
+        return itertools.chain.from_iterable(pool.imap(_top_part, tasks))
+
+    def submit_indices(self, texts, k, pool, chunk=128):
+        """As submit, returning offsets into ror_ids for consumers sharing the record order."""
+        tasks = ((texts[i:i + chunk], k) for i in range(0, len(texts), chunk))
+        return itertools.chain.from_iterable(pool.imap(_index_part, tasks))
