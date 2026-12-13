@@ -199,6 +199,8 @@ The validation and test splits name 1,255 institutions absent from the training 
 | validation without the CNRS strings | 1,440 | 1,382 | Baseline, unseen split | 83.5 |  | 75.1 |
 |  |  |  | ror-set-point, unseen split | 88.1 |  | 82.6 |
 
+On unseen validation, the 87.6% held-out micro recall for `ror-set-point, unseen split` came from padded evaluation batches during training. With matched packed batches, the same model scores 87.15% held-out micro recall (see [unseen validation](institution-replay.md#unseen-validation)).
+
 The validation split holds the 272 strings that name CNRS. Recall of their links to CNRS is 84.6 (230 of 272) for `ror-set-point, unseen split` and 93.8 for the baseline. The candidates hold 243 of these 272 links.
 
 ### Use of the test splits

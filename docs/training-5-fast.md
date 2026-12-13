@@ -14,7 +14,7 @@ jobs/submit.sh strict_accelerated --flavor h200 --timeout 25m --detach \
     -e STEP=replay -e RUN=/bucket/runs/replay
 ```
 
-The job checks the input files, weights and labels. It saves the complete matcher for seed 1363 in `model/`. Use this folder for inference.
+The job checks the input files, weights and labels. By default, replay trains paired random-control and hard-example arms across three seeds (`1363`, `1364` and `1365`) and saves the complete matcher for seed 1363 in `model/`. Set `PRIMARY_ONLY=1` (`--primary-only` on `jobs/institution_replay.py`) to train only the primary seed-1363 hard reviewer when you do not need the paired control or extra seed checkpoints. Set `REPLAY_SCORER=1` (`--replay-scorer` on `jobs/institution_replay.py`) to also fine-tune the candidate scorer on the 283 shortlist-omission rows in `institution_ranking`. Use `model/` for inference.
 
 | Output in `RUN` | Use |
 |---|---|
@@ -47,7 +47,7 @@ The [audit](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/blob
 
 A teacher score of at least 0.5 counts as a positive. The full registry stays available for search. Held-out records can occur as negative candidates. The final training pass ignores all of them in the loss.
 
-The phase 5 jobs check file hashes against this audit before training. They use the exact phase 3 and 4 inputs in the fast model repository. They do not open test files. A new run of phases 3 and 4 needs its own audit. Use `jobs/strict_audit.py` to check a new build. Its output does not replace the hashes for this release.
+Reproducing the published v1 release checks file hashes against this audit and reads the frozen phase 3 and 4 inputs from `/fast`. You can also bootstrap `STEP=fit` directly from fresh phase 3 and phase 4 outputs without mounting a finished `/fast` bundle. That path supports both `MODE=unseen` (the strict 1,255-institution holdout) and `MODE=full` (all training institutions, producing a full-institution fast bundle). Use `jobs/strict_audit.py` to audit a fresh strict build. Its output does not replace the hashes for the released v1 bundle.
 
 ## Train the scorer and reviewer
 
@@ -69,14 +69,30 @@ The job prepares the training data and trains the two models in five steps.
 4. Reserve about a tenth of each set to learn when the scorer and the set model disagree. Use this estimate to select examples for the reviewer.
 5. Start the reviewer from the strict set model. Train for one epoch on 88,834 teacher lists and 47,253 synthetic lists. Then train for two epochs on the 16,260 human examples. Keep the embeddings fixed. Leave missing records out of the list.
 
+### Bootstrap and v3 scorer options
+
+When training a fresh fast bundle directly from phase 3 and phase 4 models instead of repeating the released v1 checkpoint, `STEP=fit` accepts two sets of options.
+
+| Setting | Default (v1 release) | Effect |
+|---|---|---|
+| `MODE` | `unseen` | Use `MODE=unseen` for the strict 1,255-institution holdout, or `MODE=full` to train a full-institution production fast bundle |
+| `QUERY_TOKENS` | `48` | Maximum E5 query content tokens used by the scorer (for example `QUERY_TOKENS=96` to match mmBERT's 96-token string limit) |
+| `RECORD_TOKENS` | `48` | Maximum E5 record content tokens used by the scorer (for example `RECORD_TOKENS=64` to match mmBERT's 64-token record limit) |
+| `ALIGN_K` | `8` | Candidates scored with layer-8 cross-token alignment (for example `ALIGN_K=16` to cover more dense and lexical candidates, including secondary acronym hits) |
+| `CALIBRATE_REVIEWER` | `0` | Set `CALIBRATE_REVIEWER=1` to fit out-of-fold Platt parameters `(a, b)` for the reviewer and store them in `router.safetensors` under `review-benefit-v2` |
+
+Setting `QUERY_TOKENS=96 RECORD_TOKENS=64 ALIGN_K=16` saves `scorer.safetensors` under the `e5-layer8-alignment-v3` schema. `FastMatcher` reads those limits from the checkpoint metadata automatically at inference time.
+
 ## Train on difficult examples
 
 The [five training folds](institution-mining.md) supply the candidate lists. Use the human labels to mark each candidate as correct or incorrect. Set the loss mask to zero for each held-out record.
 
-The final pass uses the 9,395 examples in `institution_replay`. The file includes 7,516 ordinary examples and all 1,879 difficult examples from `institution_reviewer`. Do not add the difficult examples a second time.
+The final pass uses the 9,395 examples in `institution_replay`. The file includes 7,516 ordinary examples and all 1,879 difficult examples from `institution_reviewer`. Do not add the difficult examples a second time. Set `PRIMARY_ONLY=1` (`--primary-only` on `jobs/institution_replay.py`) to run only the primary seed-1363 hard reviewer instead of all three paired seeds.
 
 Keep the embeddings fixed. Train for one epoch with AdamW. Use a peak learning rate of 0.0000008 and a batch limit of 8,192 tokens. The first 5% of updates increase the rate. The remaining updates reduce it to zero. The published reviewer took 279 updates.
 
-The scorer and the review rule stay fixed. Use the top four candidates if the second-highest score is below 0.1. Otherwise, use the top eight. Add any other candidate with a score of at least 0.5. Shuffle this list before the reviewer reads it. The reviewer returns each record with a final score of at least 0.4377.
+By default, the scorer stays fixed during replay. Set `REPLAY_SCORER=1` to also fine-tune the scorer on the 283 shortlist-omission rows in `institution_ranking` paired with background rows (`replay_scorer` in `src/ror_set_point/training/interaction.py`). That pass adds a pairwise margin loss between omitted gold positives and active shortlist negatives and respects `m = 0` holdout masks.
+
+The review rule selects the top four candidates if the second-highest score is below 0.1. Otherwise, it selects the top eight. It adds any other candidate with a score of at least 0.5 and shuffles the shortlist before the reviewer reads it. The v1 reviewer policy sets a raw sigmoid cutoff of 0.4377. By default at inference time, `FastMatcher` applies an exact decision-preserving monotone Platt shift (`a = 1.0`, `b = 0.25055`) that maps 0.4377 to `p >= 0.5` without changing any binary match decision. Pass `--raw-fast-scores` to emit unshifted reviewer sigmoids at the 0.4377 cutoff. Routers saved under schema `review-benefit-v2` can also store full out-of-fold Platt parameters `(a, b)` fitted on out-of-fold reviewer logits.
 
 See [the training and validation checks](institution-replay.md) for the expected counts. To check the published matcher without training, run the [validation and speed job](jobs.md#check-the-fast-matcher).

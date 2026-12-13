@@ -4,7 +4,7 @@ The set model reads an affiliation string and its candidates together. It gives 
 
 The [full-mode set model](https://huggingface.co/adambuttrick/ror-set-point-set-model-mmbert-base-mask) learns from the StartLux judgments and the candidates of the full-mode retriever. The [strict set model](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/tree/main/set_model) uses the retriever trained with the institution holdout. Both versions use the [mention mask](#the-mention-mask).
 
-[Phase 5](training-5-fast.md) starts from the strict set model. It trains a reviewer that reads shorter lists and uses a different cutoff. See the [comparison on four tests](institution-suite.md).
+[Phase 5](training-5-fast.md) starts from the strict set model. It trains a reviewer that reads shorter lists (default inference maps its 0.4377 raw cutoff to `p >= 0.5`). See the [comparison on four tests](institution-suite.md).
 
 ## The model
 
@@ -106,7 +106,9 @@ U=dataset/data/affiliations_unseen_institutions
        --base jhu-clsp/mmBERT-base --base-revision c5955035435e2bf121cde7f3c8863ef52ff35d82
    ```
 
-   Use `--stage1 FILE` to save the stage 1 weights. If the file exists, the script checks the stage 1 rows and settings. It reuses the weights if both match. Otherwise, it stops. For example, changing only `--lexical-k` leaves stage 1 unchanged and saves about 1.8 hours on an H200.
+   On CUDA with a ModernBERT encoder and `flash-attn`, `train.py` uses packed FlashAttention-2 batches automatically (`--batch-tokens 16384` for training and 65,536 tokens for out-of-fold and validation scoring). Pass `--no-packed` to fall back to padded SDPA batches (`--batch-size 16`).
+
+   Use `--stage1 FILE` to save the stage 1 weights. If the file exists, the script checks the stage 1 rows and settings, including packed mode and `--batch-tokens`. It reuses the weights if both match. Otherwise, it stops. For example, changing only `--lexical-k` leaves stage 1 unchanged.
 
 ### Training sequence
 
@@ -130,10 +132,10 @@ U=dataset/data/affiliations_unseen_institutions
 | Setting | Value |
 |---|---|
 | Loss | Binary cross-entropy against the targets, over the real candidates that the mention mask keeps |
-| Stage 1 | 1 epoch at learning rate 2e-5. Full mode takes 20,603 steps and strict mode takes 19,209 |
-| Stage 2 | 2 epochs at learning rate 1e-5. The final run takes 2,522 steps in full mode and 2,034 in strict mode |
+| Stage 1 | 1 epoch at learning rate 2e-5. Padded released runs took 20,603 steps in full mode and 19,209 in strict mode |
+| Stage 2 | 2 epochs at learning rate 1e-5. Padded released runs took 2,522 steps in full mode and 2,034 in strict mode |
 | Folds | 5, by the sha256 of the fold seed (20261022) and the normalized string |
-| Batch | 16 strings |
+| Batch | Packed FlashAttention-2 batches of `--batch-tokens 16384` tokens automatically on CUDA with ModernBERT and `flash-attn`; `--no-packed` (or CPU / other encoders) uses padded SDPA batches of `--batch-size 16` strings |
 | Optimizer | AdamW, weight decay 0.01 |
 | Schedule | Linear warm-up for 5% of the steps, then linear decay |
 | Precision | bf16 autocast. The saved encoder is bf16 |
@@ -154,7 +156,7 @@ On `affiliations` validation, a separate fit gives a = 0.830 and b = −0.233. E
 
 ## Hardware and time
 
-The full-mode model trained on one NVIDIA H200 in 3.3 hours (11,963 s). The training script answers 141 strings per second in padded batches. With [packed batches and flash-attention](inference.md#the-set-model-on-a-cuda-gpu), the same model answers 674 strings per second on `openalex_sample` test.
+The released full-mode model trained with the earlier padded SDPA path (`--no-packed`) on one NVIDIA H200 in 3.3 hours (11,963 s), answering 141 strings per second during training-time validation. `train.py` now defaults to packed FlashAttention-2 batches (`--batch-tokens 16384` for training and 65,536 tokens for evaluation) automatically on CUDA with ModernBERT and `flash-attn`. That path removes padding overhead and matches packed inference. With [packed batches and flash-attention](inference.md#the-set-model-on-a-cuda-gpu), the released model answers 674 strings per second on `openalex_sample` test.
 
 ## Evaluation
 
@@ -171,7 +173,7 @@ The table gives exact match, precision and recall in percent. Test answers come 
 | `affiliations_unseen_institutions` validation | 1,914 | Baseline, unseen split | 75.0 | 94.8 | 84.8 |
 |  |  | Strict mode | 81.1 | 96.8 | 87.3 |
 
-For the 1,755 test links to held-out institutions, strict mode gives 90.2% micro recall and 89.9% macro recall. The baseline gives 86.3% and 84.8%. For the 1,844 validation links, training-time recall is 87.6% micro and 89.2% macro. The baseline gives 84.9% micro recall.
+For the 1,755 test links to held-out institutions, strict mode gives 90.2% micro recall and 89.9% macro recall. The baseline gives 86.3% and 84.8%. For the 1,844 validation links, padded training-time recall is 87.6% micro and 89.2% macro (the matched packed-batch score is 87.15% micro recall; see [unseen validation](institution-replay.md#unseen-validation)). The baseline gives 84.9% micro recall.
 
 [Evaluation](evaluation.md) also gives results for `datacite` and `openalex_sample`.
 

@@ -29,6 +29,7 @@ The validation split contains 1,914 strings and 3,292 correct links. Exact match
 | Matcher | Exact answers | Exact match | Correct links | Incorrect links | Precision | Recall |
 |---|---:|---:|---:|---:|---:|---:|
 | ror-set-point | 1,555 | 81.24% | 2,875 | 95 | 96.80% | 87.33% |
+| ror-set-point-fast (`control`, pre-replay) | 1,570 | 82.03% | 2,887 | 101 | 96.62% | 87.70% |
 | ror-set-point-fast | 1,564 | 81.71% | 2,876 | 97 | 96.74% | 87.36% |
 
 Of these strings, 1,654 name a held-out institution. They contain 1,844 links to 618 held-out institutions. Micro recall counts these links together. Macro recall gives each institution equal weight.
@@ -36,9 +37,12 @@ Of these strings, 1,654 name a held-out institution. They contain 1,844 links to
 | Matcher | Links found | Micro recall | Macro recall | Exact match on these strings |
 |---|---:|---:|---:|---:|
 | ror-set-point | 1,607 | 87.15% | 89.12% | 79.75% |
+| ror-set-point-fast (`control`, pre-replay) | 1,608 | 87.20% |  |  |
 | ror-set-point-fast | 1,601 | 86.82% | 89.25% | 80.11% |
 
 The fast matcher can only select records on its short list. The lists contained 3,118 correct links, including 1,752 links to held-out institutions.
+
+Compared with the pre-replay `control` reviewer, hard-example replay trades recall for precision. On unseen validation, replay removes 4 false positives (101 to 97), lifting precision from 96.62% to 96.74%. At the same time, it loses 11 true positives (2,887 to 2,876), 7 held-out true positives (1,608 to 1,601) and 6 exact answers (1,570 to 1,564). On unseen test ([docs/institution-suite.md](institution-suite.md#pre-replay-control-comparison)), replay raises precision from 94.22% to 94.63% and moves exact answers from 1,649 to 1,650, while lowering recall from 87.75% to 87.37% and held-out true positives from 1,582 to 1,572. Run `python jobs/suite_csv.py --report <report.json> --out <results.csv> --include-control` to include the pre-replay `control` rows in the exported CSV.
 
 ## Check the output
 

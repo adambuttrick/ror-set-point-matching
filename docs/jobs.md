@@ -42,7 +42,9 @@ jobs/submit.sh match --flavor h200 --timeout 1h --detach \
     -e OUT=/bucket/runs/fast/answers.jsonl
 ```
 
-Use `FAST` with `MODE=run`. The job reads the registry from `/dataset/data/ror_records`. It builds the fast index in memory. It skips steps 1 and 2. To score a labeled validation file, use `pipeline` with the same options and add `-e GOLD=<path>`.
+Use `FAST` with `MODE=run`. During startup, `FastMatcher` streams record projections in chunks and uses about 3.9 GiB of resident GPU memory, with peak memory under 7 GiB at `--batch-tokens 65536` or about 2.6 GiB resident with `--quantize-index`. Fast jobs therefore run on 8 GB to 24 GB GPUs such as `l4x1` as well as `h200`.
+
+Pass `--fast-cache /bucket/index/fast_index.safetensors` in `MATCH_ARGS` to save and reuse the ~2.8 GB pre-projected record index so warm runs skip E5 record encoding. On multi-GPU jobs, `jobs/match.sh` builds this fast index cache once before starting the per-GPU shards. Because the loader hashes decompressed record bytes, `records.jsonl.gz` from `ror_data.sh` works alongside `train.jsonl` automatically. To run the fast matcher against a newer ROR release such as v2.15 or later, point `RECORDS` at that folder and add `--allow-new-records` to `MATCH_ARGS`. You can also pass `--batch-tokens`, `--batch-size`, `--dedup-cache`, `--fp8` (on Hopper GPUs), `--quantize-index` or `--raw-fast-scores` in `MATCH_ARGS`. To score a labeled validation file, use `pipeline` with the same options and add `-e GOLD=<path>`.
 
 Use a new `OUT` path for each input or model. To continue an interrupted job, use the original settings and output path.
 
@@ -96,7 +98,7 @@ runs/<name>/                                    answers, candidates and scores
 
 ## Step 1: the records folder
 
-Steps 1 and 2 apply to the full matcher.
+Step 1 also works with the fast matcher. Its compressed `records.jsonl.gz` matches v2.14 `train.jsonl` automatically through decompressed content hashing, and newer releases such as v2.15 or later work with `--allow-new-records`. Step 2 builds the retriever-only index for the full matcher.
 
 ```
 jobs/submit.sh ror_data --flavor cpu-basic --timeout 30m
@@ -142,7 +144,8 @@ The input can also be in a dataset repository. Mount it with `-v hf://datasets/<
 | `OUT` | | The answers. JSON Lines, not gzip |
 | `MODE` | `run` | `run`, `candidates` or `answer` ([inference.md](inference.md#match-in-two-steps)) |
 | `WORKERS` | The vCPUs for each GPU, minus 1 | Processes for the lexical index, for each GPU |
-| `MATCH_ARGS` | | Other options of match, for example `--text-field affiliation --chunk-size 50000` |
+| `FAST` | | Path to a fast model folder such as `/fast` (use with `MODE=run` only) |
+| `MATCH_ARGS` | | Other options of match, for example `--text-field affiliation --chunk-size 50000 --dedup-cache 200000` or `--fast-cache /bucket/index/fast_index.safetensors --fp8` |
 
 The step uses the vCPUs of the job's cgroup, not `nproc`. On an h200 job, `nproc` gives the 224 CPUs of the host.
 
@@ -158,14 +161,14 @@ For example, if the job writes 14,000 rows before a timeout, increase `--timeout
 
 On a machine with several GPUs, `match.sh` uses `jobs/shards.py` to start one process per GPU.
 
-1. The full matcher checks its index once. The fast matcher builds an index on each GPU.
-2. It divides the input into parts of consecutive rows, one part for each GPU. A `.txt` input becomes JSON Lines rows with the line number as `id`, as match gives it.
-3. Process i runs on GPU i (`CUDA_VISIBLE_DEVICES`), with its part as `--input` and `OUT.parts/part-i.jsonl` as `--out`, with `--resume`.
-4. When all parts are complete, it joins them into `OUT` in the order of the input, and removes `OUT.parts`.
+1. The full matcher checks its retriever index once. In fast mode, `jobs/match.sh` builds the `--fast-cache` pre-projected record index once before starting the shards so each GPU loads the cached tensors instead of repeating E5 record encoding.
+2. By default (`jobs/shards.py --partition hash`), the script streams the input in one pass and routes each row by `crc32(text) % --gpus`. Identical strings land on the same GPU shard and share its `--dedup-cache` (default `200000` distinct strings across chunks, `0` turns it off). It writes `OUT.parts/order.bin` so the join restores the original input row order. Pass `--partition contiguous` to split consecutive rows instead (byte-balanced on line boundaries for uncompressed JSONL). A `.txt` input becomes JSON Lines rows with the line number as `id`, as match gives it.
+3. Each process runs on its own GPU (honoring any existing `CUDA_VISIBLE_DEVICES` list), with its shard as `--input` and `OUT.parts/part-i.jsonl` as `--out`, with `--resume`.
+4. When all parts finish, `jobs/shards.py` joins them into `OUT` in exact input order and removes `OUT.parts`.
 
-`OUT.parts/plan.json` gives the input, its number of rows and the number of parts. When a job ends just after the join, the bucket can keep some files of `OUT.parts`. Parts with no plan are thus removed when a run starts, and `OUT.parts` is removed when `OUT` is complete.
+`OUT.parts/plan.json` records the input path, total rows, partition mode, and per-part row counts. When a job ends just after the join, the bucket can keep some files of `OUT.parts`. Parts with no plan are removed when a run starts, and `OUT.parts` is removed when `OUT` is complete.
 
-If a process fails, the others continue. Resume with the same number of GPUs, including for a job that started on one GPU. To change the number of GPUs, start a new job with a different output path.
+If a process fails, the others continue. Resume with the same number of GPUs and the same `--partition` mode, including for a job that started on one GPU. To change the GPU count or partition mode, start a new job with a different output path.
 
 The full matcher processed 40,000 strings in 199 seconds on four NVIDIA L4 GPUs (`l4x4`), including loading. Scores can vary slightly [across GPUs](#compare-results-across-gpus).
 
