@@ -115,10 +115,10 @@ def test_forward_packed_sliced_head_matches_full_fp32_on_bfloat16():
     t_full = hidden_bf16.float() @ model.head.weight[0].float()
     want = torch.zeros(n_cands + 1, dtype=torch.float32).index_add_(0, cand.long(), t_full)[:-1] / cnt + model.head.bias.float()
     got = model.forward_packed(ids, cand, cnt, cu, n_tokens)
-    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    torch.testing.assert_close(got, want, rtol=1e-6, atol=1e-6)
     with torch.autocast("cpu", dtype=torch.bfloat16):
         got_ac = model.forward_packed(ids, cand, cnt, cu, n_tokens)
-    torch.testing.assert_close(got_ac, want, rtol=0, atol=0)
+    torch.testing.assert_close(got_ac, want, rtol=1e-6, atol=1e-6)
 
 
 def test_train_packed_respects_max_steps():

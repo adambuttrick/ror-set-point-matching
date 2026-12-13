@@ -23,7 +23,7 @@ from .retriever import weights_sha256
 from .set_model import cuda_amp_dtype
 
 PROJECTED_CACHE_SCHEMA = "ror-fast-projected-cache-v1"
-_BUILD_CHUNK = 4096
+_BUILD_CHUNK = 8192
 
 
 def inverse_frequency(ids, vocab):
@@ -225,8 +225,9 @@ class InteractionIndex:
                     pad_mask = (ids_c < 0).unsqueeze(-1)
                     with torch.autocast("cuda", dtype=amp_dtype, enabled=self.device.type == "cuda"):
                         ps = scorer.model._slots(slots_c.float())
-                        pt = scorer.model.alignment.encode(tokens_c.masked_fill(pad_mask, 0))
-                        pt = pt.masked_fill(pad_mask, 0)
+                        pt = torch.cat([scorer.model.alignment.encode(x) for x in tokens_c.split(2048)])
+                        if self.quantize:
+                            pt = pt.masked_fill(pad_mask, 0)
                     del slots_c, tokens_c
                     if self.quantize:
                         vec_q, vec_sc = _quantize_int8(vec_c)
@@ -425,7 +426,7 @@ class InteractionIndex:
 
         q_len = ids.shape[1]
         trim_lens = None
-        if saved is None and scorer is not None and q_len > 8:
+        if saved is None and scorer is not None and q_len > 48:
             pos = torch.arange(1, q_len + 1, device=ids.device)
             trim_lens = ((ids >= 0) * pos).amax(1).cpu().tolist()
 

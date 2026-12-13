@@ -357,7 +357,7 @@ def token_batches(lengths, order, batch_tokens, *, isolate_outliers=False):
 def _packed_logits_plan(model, packer, p, device, batch_tokens):
     model.eval()
     order = [i for i in np.argsort(-p.length, kind="stable").tolist() if p.n[i]]
-    batches = token_batches(p.length.tolist(), order, batch_tokens, isolate_outliers=True)
+    batches = token_batches(p.length.tolist(), order, batch_tokens)
     z = []
     for step, sel in enumerate(batches):
         ids, cand, cnt, cu, m = packer.pack(p, sel)

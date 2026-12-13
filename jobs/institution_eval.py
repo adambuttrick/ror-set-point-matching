@@ -129,9 +129,9 @@ def validation(path, digest, methods, records, held):
     return result
 
 
-def measure(folder, data, out, final_eval=False):
+def measure(folder, data, out, final_eval=False, *, records_dir=None):
     ref, audit = selection(folder)
-    root = os.environ.get("RECORDS") or str(data / "ror_records")
+    root = str(data / "ror_records") if records_dir is None else str(records_dir)
     split = data / UNSEEN
     rec_path = records_file(root)
     if content_sha256(rec_path) != RECORDS_SHA:
@@ -197,4 +197,5 @@ def measure(folder, data, out, final_eval=False):
 
 if __name__ == "__main__":
     measure(Path(os.environ.get("FAST_ROOT", "/fast")), Path("/dataset/data"),
-            Path(os.environ["RUN"]), os.getenv("FINAL_EVAL") == "1")
+            Path(os.environ["RUN"]), os.getenv("FINAL_EVAL") == "1",
+            records_dir=os.environ.get("RECORDS"))
