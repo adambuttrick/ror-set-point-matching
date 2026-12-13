@@ -11,7 +11,7 @@ The repository contains the code that trains the models, runs the matcher and ev
 | Full | All candidates together | 640 | [Standard weights](#full-matcher) or [strict weights](docs/inference.md#strict-full-matcher) |
 | Fast | A shortlist of candidates | 3,257 | [Fast matcher](#fast-matcher) |
 
-On one NVIDIA H200, the fast matcher processed **5.09×** as many distinct strings per second as the serial full-matcher baseline (`640` vs `3,257` strings per second on the validation job; `623` vs `3,139`, or `5.03×`, on the test job). That [speed measurement](docs/inference.md#speed-on-one-h200) timed warm throughput on 20,000 distinct stage-1 teacher strings before we added pipelined integer-index matching and cross-chunk caching. It excludes startup and disk access. Inputs with more multi-institution strings or more non-Latin text route a larger share of strings to 8-candidate shortlists instead of 4, which lowers throughput relative to that slice.
+On one NVIDIA H200, the fast matcher processed **5.09×** as many distinct strings per second as the serial full-matcher baseline (`640` vs `3,257` strings per second on the released validation job; `623` vs `3,139`, or `5.03×`, on the test job, and `628` vs `3,381`, or `5.38×`, with the current integer-index pipeline). That [speed measurement](docs/inference.md#speed-on-one-h200) timed warm throughput on 20,000 distinct stage-1 teacher strings and excludes startup and disk access. Inputs with more multi-institution or ambiguous strings route a larger share of strings to 8-candidate shortlists instead of 4, which lowers throughput relative to single-institution slices.
 
 With the same training exclusions, the full matcher had higher precision on all four tests. See the [results by source](#results) and [scores for the strict split](docs/institution-suite.md).
 
@@ -210,7 +210,7 @@ Run the commands from the project folder. See [inference](docs/inference.md) for
 
 ### Fast matcher
 
-Put one affiliation per line in `strings.txt`. These commands use the dataset's ROR v2.14 records and the fast model. `FastMatcher` streams record projections in chunks during startup without keeping unprojected layer-8 states in memory. On an NVIDIA H200, it uses **3.91 GiB** of resident GPU memory (`5.05 GiB` cold startup peak, `5.18 GiB` peak at `--batch-tokens 65536`), or **2.70 GiB** resident (`3.85 GiB` startup peak) with `--quantize-index` at zero validation accuracy loss. It runs comfortably on 8 GB to 24 GB GPUs such as L4, A10G, T4 and RTX cards, as well as H200.
+Put one affiliation per line in `strings.txt`. These commands use the dataset's ROR v2.14 records and the fast model. `FastMatcher` streams record projections in chunks during startup without keeping unprojected layer-8 states in memory. On an NVIDIA H200, `torch.cuda.max_memory_allocated()` measures **3.91 GiB** resident (`5.05 GiB` cold startup peak, `5.18 GiB` peak at `--batch-tokens 65536`), or **2.70 GiB** resident (`3.85 GiB` startup peak) with `--quantize-index` while matching the frozen `1,564` exact / `2,876` TP / `97` FP unseen-validation counts. It runs comfortably on 12 GB to 24 GB Ampere and newer GPUs such as L4 (verified on `l4x4`), A10G and RTX cards, as well as H200.
 
 ```sh
 uv run hf download adambuttrick/ror-set-point-matching-train-validation-test --repo-type dataset \

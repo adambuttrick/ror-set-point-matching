@@ -222,12 +222,11 @@ class InteractionIndex:
                     pooled, slots_c, vec_c, ids_c, tokens_c = encode_interactions(
                         r.model, texts[start:end], "passage", 128, **enc_kw
                     )
-                    pad_mask = (ids_c < 0).unsqueeze(-1)
                     with torch.autocast("cuda", dtype=amp_dtype, enabled=self.device.type == "cuda"):
                         ps = scorer.model._slots(slots_c.float())
                         pt = torch.cat([scorer.model.alignment.encode(x) for x in tokens_c.split(2048)])
                         if self.quantize:
-                            pt = pt.masked_fill(pad_mask, 0)
+                            pt = pt.masked_fill((ids_c < 0).unsqueeze(-1), 0)
                     del slots_c, tokens_c
                     if self.quantize:
                         vec_q, vec_sc = _quantize_int8(vec_c)
