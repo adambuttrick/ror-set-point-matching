@@ -1,10 +1,17 @@
 """Fine-tune a reviewer on shortlists from the frozen interaction model."""
+import os
 import random
 from collections import Counter
+from pathlib import Path
+
+import torch
 
 from interaction import STAGE1, labelled_rows, teacher_rows
 from interaction_synthetic import synthetic_stage
+from ror_set_point.common.sampling import reserve_for_gate
+from ror_set_point.inference.benefit import BenefitRouter
 from ror_set_point.inference.reviewer import new_reviewer, save_reviewer
+from ror_set_point.training.interaction import fit_reviewer_calibration
 from ror_set_point.training.set_model.packed import train_packed
 
 
@@ -34,28 +41,73 @@ def training_lists(engine, source, rng, keep):
     return rows, dict(counts, available=len(texts), keep=keep)
 
 
-def train(engine, pool, timing, labels, scorer, out, held_out):
+def _fit_oof_calibration(model, cal_rows):
+    model.model.eval()
+    raw_scores = model.scores([(r["s"], r["c"]) for r in cal_rows])
+    logits, targets, masks = [], [], []
+    for row, scores in zip(cal_rows, raw_scores, strict=True):
+        logits.extend(scores)
+        targets.extend(row["y"])
+        masks.extend(row.get("m", [1] * len(row["c"])))
+    return fit_reviewer_calibration(logits, targets, masks)
+
+
+def train(engine, pool, timing, labels, scorer, out, held_out, *, prepared=None,
+          set_model_dir=None, stage1=None, root=None, calibrate=False, require_held_out=True):
     rng = random.Random(1363)
     table = engine.table
-    first, teacher = training_lists(engine, teacher_rows(table, labels, with_texts=True), rng, .4)
-    print("Teacher shortlists", teacher)
-    synth, synthetic = training_lists(engine, synthetic_stage(table, pool, STAGE1, timing, with_texts=True), rng, .3)
-    print("Synthetic shortlists", synthetic)
-    first.extend(synth)
-    del synth
-    labelled = labelled_rows(table, pool, timing, with_texts=True, held_out=held_out)
-    second, human = training_lists(engine, labelled, rng, 1.)
-    del labelled
+    stage1_path = STAGE1 if stage1 is None else str(stage1)
+    if prepared is not None:
+        sources = list(prepared)
+        first, teacher = training_lists(engine, sources[0], rng, .4)
+        sources[0] = None
+        print("Teacher shortlists", teacher)
+        synth, synthetic = training_lists(engine, sources[1], rng, .3)
+        sources[1] = None
+        print("Synthetic shortlists", synthetic)
+        first.extend(synth)
+        del synth
+        second, human = training_lists(engine, sources[2], rng, 1.)
+        sources[2] = None
+        del sources
+    else:
+        first, teacher = training_lists(
+            engine, teacher_rows(table, labels, with_texts=True, stage1=stage1_path,
+                                 require_held_out=require_held_out), rng, .4)
+        print("Teacher shortlists", teacher)
+        synth, synthetic = training_lists(engine, synthetic_stage(table, pool, stage1_path, timing, with_texts=True),
+                                          rng, .3)
+        print("Synthetic shortlists", synthetic)
+        first.extend(synth)
+        del synth
+        labelled = labelled_rows(table, pool, timing, with_texts=True, held_out=held_out, root=root)
+        second, human = training_lists(engine, labelled, rng, 1.)
+        del labelled
     print("Labeled shortlists", human)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     base = table.m.set_model
     model = new_reviewer(base)
     rate = 7e-6
     first_stage = train_packed(model.model, model.packer, first, epochs=1, lr=rate, batch_tokens=16384)
     del first
     path = out / "reviewer.safetensors"
-    second_stage = train_packed(model.model, model.packer, second, epochs=2, lr=rate / 2, batch_tokens=8192)
+    cal_rows = []
+    second_train = second
+    if calibrate:
+        cal_rows = [r for r in second if reserve_for_gate(r["s"])]
+        second_train = [r for r in second if not reserve_for_gate(r["s"])]
+        if not cal_rows or not second_train:
+            raise ValueError("insufficient OOF rows for reviewer calibration")
+    second_stage = train_packed(model.model, model.packer, second_train, epochs=2, lr=rate / 2, batch_tokens=8192)
     if any(not p.isfinite().all().item() for p in model.model.parameters() if p.requires_grad):
         raise ValueError("nonfinite reviewer weights")
-    save_reviewer(model, path, "/fast/set_model", scorer)
-    return dict(teacher=teacher, synthetic=synthetic, human=human, steps=[first_stage, second_stage],
-                depth=22, rate=rate), path
+    base_dir = Path(set_model_dir) if set_model_dir is not None else Path(os.environ.get("FAST_ROOT", "/fast")) / "set_model"
+    save_reviewer(model, path, base_dir, scorer)
+    history = dict(teacher=teacher, synthetic=synthetic, human=human, steps=[first_stage, second_stage],
+                   depth=22, rate=rate)
+    if calibrate:
+        cal = _fit_oof_calibration(model, cal_rows)
+        BenefitRouter(calibration=cal).save(out / "router.safetensors", scorer, path)
+        history["calibration"] = cal
+    return history, path

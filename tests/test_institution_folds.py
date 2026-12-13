@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from ror_set_point.common.io import read_jsonl, sha256, write_jsonl
+from ror_set_point.common.io import content_sha256, read_jsonl, sha256, write_jsonl
 from ror_set_point.common.text import text_key
 from ror_set_point.inference.match import order
 
@@ -41,7 +41,21 @@ def test_institution_groups_cover_each_key_once_with_no_shared_positives_or_text
         jobs.partition(human() + human()[:1], set(), 0)
 
 
-def test_filter_checks_all_positives_including_secondary_labels_and_removes_old_negatives(jobs):
+def test_partition_handles_empty_text_key_nil_strings_across_folds(jobs):
+    rows = human()
+    n = len(rows)
+    # Add multiple whitespace-only NIL rows whose text_key == "" across independent groups.
+    for i in range(6):
+        rows.append(dict(k=n + i, s=" " * (i + 1), c=["distractor"], y=[0.], fold=7))
+    seen = set()
+    for fold in range(jobs.FOLDS):
+        train, target, held, omit, info = jobs.partition(rows, set(), fold)
+        assert "" not in omit
+        seen.update(r["k"] for r in target)
+    assert seen == {r["k"] for r in rows}
+
+
+def test_filter_checks_all_positives_including_secondary_labels_and_masks_soft_held_targets(jobs):
     examples = [
         dict(q="ambiguous", pos="a", pos_all=["a", "b"], negs=[], src="teacher"),
         dict(q=" Duplicate ", pos="a", pos_all=["a"], negs=[], src="labelled"),
@@ -53,8 +67,42 @@ def test_filter_checks_all_positives_including_secondary_labels_and_removes_old_
         dict(s="positive", c=["a", "b"], y=[.7, .5], src="teacher"),
         dict(s="other", c=["a", "b", "x"], y=[.7, .49, 0.], m=[0, 0, 1], src="teacher")]
     kept, counts = jobs.filtered(mentor, {"b"}, set(), retriever=False)
-    assert kept == [dict(s="other", c=["a"], y=[.7])]
+    # Soft held-out target (0 < 0.49 < 0.5) is masked with -1.0 rather than silently clamped to 0.0.
+    assert kept == [dict(s="other", c=["a", "b"], y=[.7, -1.])]
     assert counts["excluded_institution"] == 1
+
+
+def test_training_inputs_accepts_compressed_records_and_override(jobs, tmp_path):
+    root = tmp_path / "training"
+    records = tmp_path / "records"
+    records.mkdir()
+    rec_path = records / "records.jsonl.gz"
+    write_jsonl(str(rec_path), [dict(ror_id="r1", text="Org 1")])
+    held_path = tmp_path / "held.jsonl"
+    write_jsonl(str(held_path), [dict(ror="held")])
+    for subdir, name in (("set_data", "stage1.jsonl.gz"), ("set_data", "stage2.jsonl.gz"),
+                         ("retriever_data", "train.jsonl.gz")):
+        p = root / subdir / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_jsonl(str(p), [dict(ok=1)])
+    audit_path = tmp_path / "audit.json"
+    audit_path.write_text(json.dumps(dict(
+        strict=True, held_out=1,
+        inputs=dict(held_out=sha256(held_path)),
+        sha256={
+            "stage1.jsonl.gz": sha256(root / "set_data/stage1.jsonl.gz"),
+            "stage2.jsonl.gz": sha256(root / "set_data/stage2.jsonl.gz"),
+            "train.jsonl.gz": sha256(root / "retriever_data/train.jsonl.gz"),
+        },
+        retriever=dict(normalized_overlap=0, held_out_positives=0),
+        stage1=dict(normalized_overlap=0, held_out_positives=0),
+        stage2=dict(normalized_overlap=0, held_out_positives=0),
+    )))
+    paths, outer = jobs.training_inputs(
+        root, audit_path, held_path, records,
+        audit_sha=sha256(audit_path), records_sha=content_sha256(rec_path),
+    )
+    assert outer == {"held"} and set(paths) == {"stage1.jsonl.gz", "stage2.jsonl.gz", "train.jsonl.gz"}
 
 
 @pytest.mark.parametrize("retriever", [True, False])

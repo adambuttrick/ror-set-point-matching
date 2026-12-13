@@ -55,8 +55,8 @@ for split in $SPLITS; do
         py "$CODE/jobs/check.py" answers "$RUN/$name.jsonl" "$PUBLISHED/predictions/$name.jsonl"
         echo
     } >> "$summary.tmp"
-    GOLD=$gold ANSWERS=$RUN/$name.jsonl REFERENCE=$PUBLISHED/predictions/$name.jsonl \
-        EXCLUDE_EQUAL_TO="${EXCLUDE_EQUAL_TO:-}" bash "$here/evaluate.sh" > /dev/null
+    (unset SCORES; GOLD=$gold ANSWERS=$RUN/$name.jsonl REFERENCE=$PUBLISHED/predictions/$name.jsonl \
+        EXCLUDE_EQUAL_TO="${EXCLUDE_EQUAL_TO:-}" bash "$here/evaluate.sh" > /dev/null)
     { cat "$RUN/$name.scores.md"; echo; } >> "$summary.tmp"
 done
 mv "$summary.tmp" "$summary"

@@ -1,5 +1,6 @@
 """Verify institution-dataset-v1 and rebuild reviewer supervision from strict training labels."""
 import json
+import os
 
 from institution_dataset import conflicting_labels, plan, replay_rows
 from institution_examples import SHORT_BELOW, THRESHOLD, summarize, validate_example
@@ -15,25 +16,35 @@ STAGE2_SHA = "29fe01e8d4bdf189c21bfa1b7b705a0649ee83e5e4f8e1154048e4c8dd48c59e"
 HELD_SHA = "ccb8f5129052e8118a9c2138bce6f29cf00417efdfba862adfc70546a29f4abd"
 TIMING_SHA = "dde26a1a1d0d881d1efe6d612bf170264f9fccb2ed0e32b51d8c1016cecb4693"
 
+_DEFAULT = object()
 
-def load(folder, stage2, timing, held, audit_sha, *, manifest_sha=None):
+
+def load(folder, stage2, timing, held, audit_sha, *, manifest_sha=None, verify_release=_DEFAULT):
     """Return all usable natural shortlists and the verified subset with reviewer errors."""
-    manifest = json.loads(checked(folder / "manifest.json", manifest_sha or MANIFEST_SHA).read_text())
-    if (manifest["schema"] != "institution-mining-v1" or manifest["audit_sha256"] != AUDIT_SHA
-            or audit_sha != AUDIT_SHA or manifest["threshold"] != THRESHOLD
+    verify = (os.environ.get("STRICT_VERIFY_RELEASE", "1") != "0") if verify_release is _DEFAULT else bool(verify_release)
+    manifest_file = folder / "manifest.json"
+    expected_manifest = manifest_sha if manifest_sha is not None else (MANIFEST_SHA if verify else None)
+    if expected_manifest is not None:
+        checked(manifest_file, expected_manifest)
+    manifest = json.loads(manifest_file.read_text())
+    expected_audit = AUDIT_SHA if verify else audit_sha
+    if (manifest["schema"] != "institution-mining-v1" or manifest["audit_sha256"] != expected_audit
+            or audit_sha != expected_audit or manifest["threshold"] != THRESHOLD
             or manifest["short_below"] != SHORT_BELOW):
         raise ValueError("unexpected mining schema, strict audit or policy")
-    excluded = set(map(text_key, timing))
-    if digest_set(held) != HELD_SHA or digest_set(excluded) != TIMING_SHA:
-        raise ValueError("wrong outer holdout or timing exclusions")
-    checked(stage2, STAGE2_SHA)
+    excluded = {k for s in timing if (k := text_key(s))}
+    if verify:
+        if digest_set(held) != HELD_SHA or digest_set(excluded) != TIMING_SHA:
+            raise ValueError("wrong outer holdout or timing exclusions")
+        checked(stage2, STAGE2_SHA)
     if set(manifest["sha256"]) != {f"{name}.jsonl.gz" for name in ("all", "hard", "retrieval", "ranking", "reviewer")}:
         raise ValueError("unexpected mining file set")
     for name, digest in manifest["sha256"].items():
         checked(folder / name, digest)
 
-    human = [r for r in read_jsonl(str(stage2)) if text_key(r["s"]) not in excluded]
-    partitions, _, _ = plan(human, held)
+    human = [r for r in read_jsonl(str(stage2)) if not ((k := text_key(r["s"])) and k in excluded)]
+    records_sha = manifest["folds"][0]["partition"].get("records_sha256") if manifest.get("folds") else None
+    partitions, _, _ = plan(human, held, audit_sha=audit_sha, records_sha=records_sha if not verify else None)
     targets = {}
     for (rows, info), report in zip(partitions, manifest["folds"], strict=True):
         if info != report["partition"]:

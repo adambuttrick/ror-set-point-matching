@@ -4,9 +4,9 @@ from collections import Counter
 import torch
 
 from ror_set_point.common.io import read_jsonl
+from ror_set_point.common.sampling import reserve_for_gate
 from ror_set_point.common.text import text_key
 from ror_set_point.inference.match import chunks
-from ror_set_point.training.interaction import reserve_for_gate
 
 
 def synthetic_rows(path, timing):
@@ -24,7 +24,7 @@ def synthetic_rows(path, timing):
         yield r["s"], positives, masked - positives
 
 
-def synthetic_stage(table, pool, path, timing, *, with_texts=False):
+def synthetic_stage(table, pool, path, timing, *, with_texts=False, with_all=False):
     """Align labels by ROR ID. Only a masked negative gets -1. Padding stays zero."""
     ids = table.m.retriever.ids
     parts, targets, held, strings = [], [], [], []
@@ -44,7 +44,7 @@ def synthetic_stage(table, pool, path, timing, *, with_texts=False):
             counts.update(kept=1, multi=found > 1, partial=found < len(positives), masked=y.count(-1))
             keep.append(i)
             labels.append(y)
-            if with_texts:
+            if with_texts or with_all:
                 strings.append(s)
             held.append(reserve_for_gate(s))
         if keep:
@@ -55,6 +55,8 @@ def synthetic_stage(table, pool, path, timing, *, with_texts=False):
         raise ValueError("no synthetic rows with a retrieved positive")
     target = torch.cat(targets)
     batch = type(parts[0]).join(parts)
+    if with_all:
+        return strings, batch, target, target, torch.tensor(held, dtype=torch.bool, device=table.device)
     if with_texts:
         return strings, batch, target
     return batch, target, target, torch.tensor(held, dtype=torch.bool, device=table.device)

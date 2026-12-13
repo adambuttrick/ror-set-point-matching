@@ -5,13 +5,19 @@
 #   INPUT, OUT, MODE, FAST, WORKERS, MATCH_ARGS   as in match.sh
 #   GOLD, REFERENCE, EXCLUDE_EQUAL_TO, SCORE_ARGS   as in evaluate.sh (GOLD=$INPUT for a labeled split of the dataset)
 #   ROR_VERSION, RECORDS, RETRIEVER, ...    as in lib.sh
+_CALLER_RECORDS=${RECORDS:-}
 source "$(dirname "$0")/lib.sh"
 here=$(dirname "$0")
 
 : "${INPUT:?set INPUT}" "${OUT:?set OUT}"
 describe_job
 if [ -n "${FAST:-}" ]; then
-    RECORDS=/dataset/data/ror_records
+    if [ -z "$_CALLER_RECORDS" ] && [ -e /dataset/data/ror_records/train.jsonl ]; then
+        RECORDS=/dataset/data/ror_records
+    elif [ ! -e "$RECORDS/records.jsonl.gz" ] && [ ! -e "$RECORDS/records.jsonl" ] && [ ! -e "$RECORDS/train.jsonl" ]; then
+        bash "$here/ror_data.sh"
+    fi
+    export RECORDS
 else
     bash "$here/ror_data.sh"
     setup_env
