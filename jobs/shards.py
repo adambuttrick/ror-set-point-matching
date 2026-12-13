@@ -324,8 +324,11 @@ def main(argv=None):
             shutil.rmtree(parts_dir, ignore_errors=True)
             print(f"{a.out}: 0 rows", file=sys.stderr)
             return
-        want = {"input": abs_input, "rows": n, "parts": a.gpus, "partition": a.partition, "part_rows": part_counts}
-        _write_json_atomic(work_plan_path, dict(want, text_field=f.text_field, id_field=f.id_field))
+        want = {
+            "input": abs_input, "rows": n, "parts": a.gpus, "partition": a.partition,
+            "part_rows": part_counts, "text_field": f.text_field, "id_field": f.id_field,
+        }
+        _write_json_atomic(work_plan_path, want)
         if existing_plan is None:
             _write_json_atomic(plan_path, want)
 

@@ -122,4 +122,5 @@ def test_train_reuses_prepared_stages_and_fits_oof_calibration(job, tmp_path, mo
     assert "calibration" in history and history["calibration"]["a"] > 0
     router = BenefitRouter.load(tmp_path / "router.safetensors", scorer_file, reviewer_path)
     assert router.schema == "review-benefit-v2"
+    assert router.policy.threshold == 0.5
     assert router.calibration == history["calibration"]

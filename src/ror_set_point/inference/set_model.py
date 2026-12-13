@@ -61,8 +61,9 @@ class _RowwiseFP8Linear(torch.nn.Module):
         else:
             x_fp8, scale_a = self.quantize_rows(x2d)
             out = torch._scaled_mm(
-                x_fp8, self.weight_fp8.t(), scale_a=scale_a, scale_b=self.weight_scale, out_dtype=x.dtype
-            )
+                x_fp8, self.weight_fp8.t(), scale_a=scale_a, scale_b=self.weight_scale,
+                out_dtype=torch.bfloat16, use_fast_accum=True,
+            ).to(x.dtype)
         if self.bias is not None:
             out = out + self.bias.to(out.dtype)
         return out.reshape(*shape[:-1], self.out_features)

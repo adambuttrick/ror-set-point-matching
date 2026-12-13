@@ -221,7 +221,7 @@ def test_audit_foundation_roundtrips_with_strict_prepare_fit_and_replay(tmp_path
         )
 
 
-def test_audit_full_mode_checks_all_four_tests_and_namespaced_human(tmp_path, monkeypatch):
+def test_audit_full_mode_checks_three_full_tests_and_namespaced_human(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "jobs"))
     import strict_audit
 
@@ -233,7 +233,6 @@ def test_audit_full_mode_checks_all_four_tests_and_namespaced_human(tmp_path, mo
         write_jsonl(str(path), rows)
         return sha256(path)
 
-    u = strict_audit.UNSEEN
     labelled = [
         save("affiliations/train.jsonl", dict(id="a1", text="Aff train", ror_ids=["r1"])),
         save("openalex_sample/train.jsonl", dict(id="o1", text="OA train", ror_ids=["r2"])),
@@ -245,7 +244,7 @@ def test_audit_full_mode_checks_all_four_tests_and_namespaced_human(tmp_path, mo
     )
     validation = dict(affiliations_validation=save("affiliations/validation.jsonl", dict(text="Val full")))
     tests = [dict(path="test.jsonl", sha256=save(f"{k}/test.jsonl", dict(text=k + " test")))
-             for k in (u, "affiliations", "datacite", "openalex_sample")]
+             for k in ("affiliations", "datacite", "openalex_sample")]
     meta = dict(inputs=inputs, eval_inputs=validation, eval_sets=list(validation), exclude_texts=tests)
     settings = dict(strict=False, held_out_min_p=.5)
     ret_data.mkdir()
@@ -261,5 +260,5 @@ def test_audit_full_mode_checks_all_four_tests_and_namespaced_human(tmp_path, mo
 
     report = strict_audit.audit(data, ret_data, set_data, mode="full")
     assert report["strict"] is False and report["mode"] == "full" and report["held_out"] == 0
-    assert len(report["test"]) == 4 and len(report["validation"]) == 1
+    assert len(report["test"]) == 3 and len(report["validation"]) == 1
     assert report["stage2"]["rows"] == 2

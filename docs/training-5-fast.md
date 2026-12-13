@@ -14,7 +14,7 @@ jobs/submit.sh strict_accelerated --flavor h200 --timeout 25m --detach \
     -e STEP=replay -e RUN=/bucket/runs/replay
 ```
 
-The job checks the input files, weights and labels. By default, replay trains paired random-control and hard-example arms across three seeds (`1363`, `1364` and `1365`) and saves the complete matcher for seed 1363 in `model/`. Set `PRIMARY_ONLY=1` (`--primary-only` on `jobs/institution_replay.py`) to train only the primary seed-1363 hard reviewer when you do not need the paired control or extra seed checkpoints. Set `REPLAY_SCORER=1` (`--replay-scorer` on `jobs/institution_replay.py`) to also fine-tune the candidate scorer on the 283 shortlist-omission rows in `institution_ranking`. Use `model/` for inference.
+The job checks the input files, weights and labels. By default, replay trains paired random-control and hard-example arms across three seeds (`1363`, `1364` and `1365`) and saves the complete matcher for seed 1363 in `model/`. Set `PRIMARY_ONLY=1` (`--primary-only` on `jobs/institution_replay.py`) to train only the primary seed-1363 hard reviewer when you do not need the paired control or extra seed checkpoints. Set `REPLAY_SCORER=1` (`--replay-scorer` on `jobs/institution_replay.py`) to also fine-tune the candidate scorer on the 283 shortlist-omission rows in `institution_ranking`. Set `CALIBRATE_REVIEWER=1` (`--calibrate-reviewer`) to fit post-replay out-of-fold Platt parameters `(a, b)` on reserved gate strings and store them in `model/router.safetensors` under `review-benefit-v2`. Use `model/` for inference.
 
 | Output in `RUN` | Use |
 |---|---|
@@ -47,7 +47,7 @@ The [audit](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/blob
 
 A teacher score of at least 0.5 counts as a positive. The full registry stays available for search. Held-out records can occur as negative candidates. The final training pass ignores all of them in the loss.
 
-Reproducing the published v1 release checks file hashes against this audit and reads the frozen phase 3 and 4 inputs from `/fast`. You can also bootstrap `STEP=fit` directly from fresh phase 3 and phase 4 outputs without mounting a finished `/fast` bundle. That path supports both `MODE=unseen` (the strict 1,255-institution holdout) and `MODE=full` (all training institutions, producing a full-institution fast bundle). Use `jobs/strict_audit.py` to audit a fresh strict build. Its output does not replace the hashes for the released v1 bundle.
+Reproducing the published v1 release checks file hashes against this audit and reads the frozen phase 3 and 4 inputs from `/fast`. You can also bootstrap `STEP=fit` directly from fresh phase 3 and phase 4 outputs without mounting a finished `/fast` bundle by setting `FAST_ROOT`, `AUDIT`, and `STRICT_VERIFY_RELEASE=0`. That path supports both `MODE=unseen` (the strict 1,255-institution holdout) and `MODE=full` (all training institutions, excluding the three full-mode test splits). Use `jobs/strict_audit.py` (`--mode unseen` or `--mode full`) to audit a fresh build; its output does not replace the hashes for the released v1 bundle. `STEP=fit` writes `scorer.safetensors`, `reviewer.safetensors`, optional `router.safetensors` and `fit.json`, which `STEP=replay -e FIT=<fit_dir>` then packages into a complete `model/` folder.
 
 ## Train the scorer and reviewer
 
@@ -75,11 +75,12 @@ When training a fresh fast bundle directly from phase 3 and phase 4 models inste
 
 | Setting | Default (v1 release) | Effect |
 |---|---|---|
-| `MODE` | `unseen` | Use `MODE=unseen` for the strict 1,255-institution holdout, or `MODE=full` to train a full-institution production fast bundle |
+| `STRICT_VERIFY_RELEASE` | `1` | Set `STRICT_VERIFY_RELEASE=0` when training from a fresh `FAST_ROOT` and `AUDIT` rather than the frozen v1 release hashes |
+| `MODE` | `unseen` | Use `MODE=unseen` for the strict 1,255-institution holdout, or `MODE=full` to train from full-institution phase 3 and 4 models |
 | `QUERY_TOKENS` | `48` | Maximum E5 query content tokens used by the scorer (for example `QUERY_TOKENS=96` to match mmBERT's 96-token string limit) |
 | `RECORD_TOKENS` | `48` | Maximum E5 record content tokens used by the scorer (for example `RECORD_TOKENS=64` to match mmBERT's 64-token record limit) |
 | `ALIGN_K` | `8` | Candidates scored with layer-8 cross-token alignment (for example `ALIGN_K=16` to cover more dense and lexical candidates, including secondary acronym hits) |
-| `CALIBRATE_REVIEWER` | `0` | Set `CALIBRATE_REVIEWER=1` to fit out-of-fold Platt parameters `(a, b)` for the reviewer and store them in `router.safetensors` under `review-benefit-v2` |
+| `CALIBRATE_REVIEWER` | `0` | Set `CALIBRATE_REVIEWER=1` in `STEP=fit` or `STEP=replay` to fit out-of-fold Platt parameters `(a, b)` for the reviewer and store them in `router.safetensors` under `review-benefit-v2` at `threshold = 0.5` |
 
 Setting `QUERY_TOKENS=96 RECORD_TOKENS=64 ALIGN_K=16` saves `scorer.safetensors` under the `e5-layer8-alignment-v3` schema. `FastMatcher` reads those limits from the checkpoint metadata automatically at inference time.
 

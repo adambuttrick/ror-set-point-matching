@@ -9,8 +9,9 @@ import torch
 from interaction import STAGE1, labelled_rows, teacher_rows
 from interaction_synthetic import synthetic_stage
 from ror_set_point.common.sampling import reserve_for_gate
-from ror_set_point.inference.benefit import BenefitRouter
+from ror_set_point.inference.benefit import BenefitRouter, Policy
 from ror_set_point.inference.reviewer import new_reviewer, save_reviewer
+from ror_set_point.inference.set_model import cuda_amp_dtype
 from ror_set_point.training.interaction import fit_reviewer_calibration
 from ror_set_point.training.set_model.packed import train_packed
 
@@ -43,7 +44,11 @@ def training_lists(engine, source, rng, keep):
 
 def _fit_oof_calibration(model, cal_rows):
     model.model.eval()
-    raw_scores = model.scores([(r["s"], r["c"]) for r in cal_rows])
+    dev = getattr(model, "device", None)
+    is_cuda = getattr(dev, "type", "") == "cuda"
+    amp_dtype = cuda_amp_dtype() if is_cuda else torch.bfloat16
+    with torch.no_grad(), torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=is_cuda):
+        raw_scores = model.scores([(r["s"], r["c"]) for r in cal_rows])
     logits, targets, masks = [], [], []
     for row, scores in zip(cal_rows, raw_scores, strict=True):
         logits.extend(scores)
@@ -108,6 +113,6 @@ def train(engine, pool, timing, labels, scorer, out, held_out, *, prepared=None,
                    depth=22, rate=rate)
     if calibrate:
         cal = _fit_oof_calibration(model, cal_rows)
-        BenefitRouter(calibration=cal).save(out / "router.safetensors", scorer, path)
+        BenefitRouter(policy=Policy(threshold=0.5), calibration=cal).save(out / "router.safetensors", scorer, path)
         history["calibration"] = cal
     return history, path

@@ -30,7 +30,7 @@ def _manifest(folder, names, inputs, validation, test, *, mode="unseen"):
     if m["eval_inputs"] != validation or set(m["eval_sets"]) != set(validation):
         raise ValueError("expected both validation splits only" if mode == "unseen" else "expected validation split only")
     if sorted(r["sha256"] for r in m["exclude_texts"]) != sorted(test.values()):
-        raise ValueError("expected all four test exclusions")
+        raise ValueError("expected all four test exclusions" if mode == "unseen" else "expected three full-mode test exclusions")
     return {k: m["sha256"][k] for k in names}
 
 
@@ -136,7 +136,8 @@ def audit(data, retriever_data, set_data, *, retriever_model=None, set_model=Non
                       synthetic=sha256(data / "synthetic_non_latin/train.jsonl"))
         validation = dict(affiliations_validation=exclude(data / "affiliations/validation.jsonl"))
 
-    test = {k: exclude(data / k / "test.jsonl") for k in (UNSEEN, "affiliations", "datacite", "openalex_sample")}
+    test_names = (UNSEEN, "affiliations", "datacite", "openalex_sample") if mode == "unseen" else ("affiliations", "datacite", "openalex_sample")
+    test = {k: exclude(data / k / "test.jsonl") for k in test_names}
     hashes = _manifest(retriever_data, ["train.jsonl.gz"], inputs, validation, test, mode=mode)
     hashes.update(_manifest(set_data, ["stage1.jsonl.gz", "stage2.jsonl.gz"], inputs, validation, test, mode=mode))
 

@@ -57,7 +57,8 @@ class FastMatcher:
 
     def __init__(self, records_dir, model_dir, device=None, compile=True, *,
                  fast_cache=None, allow_new_records=False, raw_scores=False,
-                 quantize_index=False, fp8=False, lexical=None, records_rows=None):
+                 quantize_index=False, fp8=False, lexical=None, records_rows=None,
+                 retriever_vectors=None):
         folder = Path(model_dir)
         manifest, actual_records_sha = verify_bundle(folder, records_dir, allow_new_records=allow_new_records)
         hashes = manifest["sha256"]
@@ -76,6 +77,8 @@ class FastMatcher:
             compile=compile, fp8=False, lexical=lexical, records_rows=rows,
             records_sha=actual_records_sha, skip_retriever_encode=True,
         )
+        if retriever_vectors is not None:
+            base.retriever.vectors = retriever_vectors
         self.lexical = base.lexical
         model = load_reviewer(
             base.set_model, reviewer, folder / "set_model", scorer,

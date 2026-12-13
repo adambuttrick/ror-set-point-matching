@@ -48,13 +48,10 @@ def test_init_from_preloaded_records_matches_directory(index, sample_rows):
         assert alt.variants == index.variants
         assert alt.acr == index.acr
         assert alt.vocab == index.vocab
-        assert np.array_equal(alt.var_rec, index.var_rec)
         assert np.array_equal(alt.var_tot, index.var_tot)
         assert alt.many_indices(TEXTS, 10) == index.many_indices(TEXTS, 10)
         assert alt.top_many(TEXTS, 10) == index.top_many(TEXTS, 10)
-    assert index.var_rec.dtype == np.int32
     assert index.var_tot.dtype == np.float64
-    assert index.var_rec.tolist() == [n for n, _ in index.variants]
     assert index.var_tot.tolist() == [sum(index.idf.get(w, 0.0) for w in t) for _, t in index.variants]
 
 
@@ -152,3 +149,14 @@ def test_init_worker_sets_omp_and_optional_torch_threads(index, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     lexical._init_worker(index)
     fake_torch.set_num_threads.assert_called_once_with(1)
+
+
+def test_pool_freezes_and_unfreezes_gc(index, monkeypatch):
+    import gc
+    events = []
+    monkeypatch.setattr(gc, "freeze", lambda: events.append("freeze"))
+    monkeypatch.setattr(gc, "unfreeze", lambda: events.append("unfreeze"))
+    with index.pool(1) as p:
+        assert events == ["freeze"]
+        assert list(index.submit(["Clinic150"], 3, p)) == [index.top("Clinic150", 3)]
+    assert events == ["freeze", "unfreeze"]

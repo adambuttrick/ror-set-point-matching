@@ -11,12 +11,12 @@ from ror_set_point.inference.match import chunks
 
 def synthetic_rows(path, timing):
     """One synthetic row per normalized string, including mixed and transliterated forms."""
-    seen = set(map(text_key, timing))
+    seen = {k for s in timing if (k := text_key(s))}
     for r in read_jsonl(str(path)):
         if r["src"] != "synthetic":
             continue
         key = text_key(r["s"])
-        if key in seen:
+        if not key or key in seen:
             continue
         positives = {x for x, y in zip(r["c"], r["y"], strict=True) if y >= .5}
         masked = {x for x, m in zip(r["c"], r["m"], strict=True) if not m} if "m" in r else set()

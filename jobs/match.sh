@@ -8,6 +8,7 @@
 #   FAST              path to the fast model folder, for example /fast. Use with MODE=run only.
 #   FAST_CACHE        optional path for the pre-projected fast index cache (auto-prewarmed on multi-GPU FAST)
 #   ALLOW_NEW_RECORDS set to 1 to forward --allow-new-records to match --fast
+#   PARTITION         multi-GPU sharding mode for jobs/shards.py: hash (default) or contiguous
 #   WORKERS           processes for the lexical index for each GPU (default: the vCPUs for each GPU - 1)
 #   MATCH_ARGS        more options of match, for example "--text-field affiliation --chunk-size 50000"
 #   RECORDS, RETRIEVER, SET_MODEL, VECTORS as in lib.sh
@@ -96,7 +97,8 @@ FastMatcher(records, model, device="cuda", compile=False, fast_cache=cache,
         mkdir -p "$(dirname "$VECTORS")"
         run "$PY" -m ror_set_point.inference.retriever --model "$RETRIEVER" --records "$RECORDS"             --record-vectors "$VECTORS"
     fi
-    run "$PY" "$CODE/jobs/shards.py" --gpus "$n_gpus" --input "$INPUT" --out "$OUT" --work "$WORK/parts"         --python "$PY" -- "${args[@]}"
+    run "$PY" "$CODE/jobs/shards.py" --gpus "$n_gpus" --partition "${PARTITION:-hash}" \
+        --input "$INPUT" --out "$OUT" --work "$WORK/parts" --python "$PY" -- "${args[@]}"
 else
     if [ -n "${FAST:-}" ]; then
         if [ "$has_fast_cache_flag" = 0 ] && [ -n "$fast_cache_arg" ]; then

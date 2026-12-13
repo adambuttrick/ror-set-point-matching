@@ -18,6 +18,7 @@ from ror_set_point.evaluation.score import count
 from ror_set_point.inference.benefit import BenefitRouter
 from ror_set_point.inference.fast import FastMatcher
 from ror_set_point.inference.interaction import InteractionMatcher
+from ror_set_point.inference.lexical import LexicalIndex
 from ror_set_point.inference.match import Matcher, unique
 from ror_set_point.inference.reviewer import load_reviewer
 
@@ -130,7 +131,8 @@ def validation(path, digest, methods, records, held):
 
 def measure(folder, data, out, final_eval=False):
     ref, audit = selection(folder)
-    root, split = str(data / "ror_records"), data / UNSEEN
+    root = os.environ.get("RECORDS") or str(data / "ror_records")
+    split = data / UNSEEN
     rec_path = records_file(root)
     if content_sha256(rec_path) != RECORDS_SHA:
         raise ValueError(f"unexpected training artifact: {Path(rec_path).name}")
@@ -140,21 +142,24 @@ def measure(folder, data, out, final_eval=False):
     if len(held) != 1255 or torch.cuda.device_count() != 1:
         raise ValueError("requires strict holdout and one GPU")
     rows = load_records(root)
-    fast = FastMatcher(root, folder, device="cuda", records_rows=rows)
-    # Build a separate Matcher so FastMatcher's in-place reviewer load cannot overwrite Phase 4 set_model weights.
-    base = Matcher(
-        root, str(folder / "retriever"), str(folder / "set_model"), device="cuda",
-        lexical=fast.lexical, records_rows=rows, skip_retriever_encode=True,
-    )
-    base.retriever.vectors = fast.engine.table.m.retriever.vectors
-    if not base.set_model.packed:
-        raise ValueError("expected packed inference")
+    lexical = LexicalIndex(rows)
     fit, scorer = folder / "training_data/fit", folder / "scorer.safetensors"
-    reviewer = load_reviewer(base.set_model, fit / "reviewer.safetensors", folder / "set_model", scorer)
-    router = BenefitRouter.load(fit / "router.safetensors", scorer, fit / "reviewer.safetensors")
-    control = InteractionMatcher(fast.engine.table, fast.engine.scorer, reviewer=reviewer)
     train = folder / "training_data/set_data"
-    with fast.lexical.pool(WORKERS) as pool:
+    with lexical.pool(WORKERS) as pool:
+        # Build base first with Retriever.encode so baseline, control and hard share exact release record vectors.
+        base = Matcher(
+            root, str(folder / "retriever"), str(folder / "set_model"), device="cuda",
+            lexical=lexical, records_rows=rows,
+        )
+        if not base.set_model.packed:
+            raise ValueError("expected packed inference")
+        fast = FastMatcher(
+            root, folder, device="cuda", lexical=lexical, records_rows=rows,
+            retriever_vectors=base.retriever.vectors,
+        )
+        reviewer = load_reviewer(base.set_model, fit / "reviewer.safetensors", folder / "set_model", scorer)
+        router = BenefitRouter.load(fit / "router.safetensors", scorer, fit / "reviewer.safetensors")
+        control = InteractionMatcher(fast.engine.table, fast.engine.scorer, reviewer=reviewer)
         shared = SharedFirstPass(control, router, fast.engine, fast.router, pool)
         eval_methods = {
             "baseline": partial(baseline, base, pool=pool),

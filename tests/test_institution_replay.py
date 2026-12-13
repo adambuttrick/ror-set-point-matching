@@ -131,12 +131,13 @@ def test_primary_only_and_replay_scorer_flow(job, monkeypatch, tmp_path):
 
     events = []
 
-    def fake_replay_scorer(recs, mdir, sc, r_rows, sh_rows, out_path, seed=1363):
+    def fake_replay_scorer(recs, mdir, sc, r_rows, sh_rows, out_path, seed=1363, *, held_out=()):
+        assert held_out == {"held"}
         events.append(("replay_scorer", len(r_rows), len(sh_rows), seed))
         Path(out_path).write_text("replayed-scorer")
         return Path(out_path)
 
-    def fake_fit_single(teacher, rows, sc, out_dir, seed, name="hard", *, model_dir=None):
+    def fake_fit_single(teacher, rows, sc, out_dir, seed, name="hard", *, model_dir=None, cal_rows=None):
         events.append(("fit_single", name, seed, Path(sc).read_text(), len(rows)))
         p = job.checkpoint(out_dir, name, seed)
         p.write_text("trained-hard-reviewer")
@@ -205,3 +206,63 @@ def test_package_primary_reviewer_and_matching_policy(job, tmp_path, monkeypatch
     assert not (folder / "set_model/unrelated").exists()
     assert (folder / "scorer.safetensors").read_text() == "trained scorer"
     job.BenefitRouter.load(folder / "router.safetensors", folder / "scorer.safetensors", reviewer)
+
+
+def test_replay_scorer_unfreezes_loaded_checkpoint_and_masks_outer_held_out(tmp_path):
+    from safetensors.torch import save_file
+    from ror_set_point.inference.interaction import InteractionMatcher, InteractionScorer
+    from ror_set_point.inference.interaction_alignment import AlignedInputs
+    from ror_set_point.training.interaction import _prepare_replay_batch, replay_scorer
+
+    torch.manual_seed(0)
+    ids = ["r_pos", "r_neg", "r_held"]
+    slots = torch.randn(3, 4, 768)
+    tokens = torch.randn(3, 8, 768)
+    rec_ids = torch.tensor([[1, 2, -1, -1, -1, -1, -1, -1],
+                            [2, 3, -1, -1, -1, -1, -1, -1],
+                            [3, 4, -1, -1, -1, -1, -1, -1]], dtype=torch.int32)
+    idf = torch.ones(16)
+
+    def fake_prepare(texts, pool=None):
+        n = len(texts)
+        return AlignedInputs(
+            index=torch.tensor([[0, 1, 2]] * n, dtype=torch.int32),
+            query=torch.randn(n, 4, 768),
+            features=torch.randn(n, 3, 60),
+            ids=torch.tensor([[1, 2, 3, -1]] * n, dtype=torch.int32),
+            tokens=torch.randn(n, 4, 768),
+        )
+
+    key = {
+        "schema": "e5-layer8-alignment-v3",
+        "records": "rec_sha",
+        "weights": "wt_sha",
+        "query_tokens": "16",
+        "record_tokens": "8",
+        "align_k": "3",
+        "align_dense_k": "2",
+    }
+    table = SimpleNamespace(
+        device=torch.device("cpu"), key=key, slots=slots, tokens=tokens, ids=rec_ids, idf=idf,
+        align_k=3, align_dense_k=2, m=SimpleNamespace(retriever=SimpleNamespace(ids=ids)),
+        prepare=fake_prepare,
+    )
+    init_scorer = InteractionScorer(table, align_k=3, align_dense_k=2)
+    ckpt = tmp_path / "scorer.safetensors"
+    save_file(init_scorer.state_dict(), str(ckpt), metadata=key)
+
+    loaded = InteractionMatcher.load(table, ckpt).scorer
+    assert not any(p.requires_grad for p in loaded.parameters())
+
+    ranking = [dict(s="q1", c=["r_pos", "r_neg"], y=[1.0, 0.0], m=[1, 1],
+                    shortlist=["r_neg"], omitted=["r_pos"], gold=["r_pos"])]
+    background = [dict(s="q2", c=["r_neg"], y=[0.0], m=[1], gold=[])]
+    _, targets, om, sn = _prepare_replay_batch(table, ranking + background, [True, False], held_out={"r_held"})
+    assert targets[:, 2].tolist() == [-1.0, -1.0]
+    assert not om[:, 2].any() and not sn[:, 2].any()
+
+    before = loaded.model.head.weight.clone()
+    replay_scorer(loaded, table, ranking, background, epochs=1, batch_size=2, held_out={"r_held"})
+    assert not torch.equal(loaded.model.head.weight, before)
+    assert not any(p.requires_grad for p in loaded.parameters())
+    assert loaded.projected_slots is not None and loaded.projected_tokens is not None

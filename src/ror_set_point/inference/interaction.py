@@ -290,15 +290,19 @@ class InteractionIndex:
             with safe_open(cache, framework="pt", device=str(self.device)) as f:
                 if f.metadata() != self.key:
                     raise ValueError("record cache differs from the retriever or records")
-                for name in fields:
-                    setattr(self, name, f.get_tensor(name))
-                target_dtype = (r.vectors.dtype if r.vectors is not None
-                                else (torch.float16 if self.device.type == "cuda" else torch.float32))
-                # A cache built on CUDA can also be read alongside a CPU retriever, and vice versa.
-                self.vec = self.vec.to(target_dtype)
-                self.slots = self.slots.to(target_dtype)
-                self.tokens = self.tokens.to(target_dtype)
-            return
+                keys = set(f.keys())
+                if r.vectors is not None or "retriever_vectors" in keys:
+                    for name in fields:
+                        setattr(self, name, f.get_tensor(name))
+                    target_dtype = (r.vectors.dtype if r.vectors is not None
+                                    else (torch.float16 if self.device.type == "cuda" else torch.float32))
+                    # A cache built on CUDA can also be read alongside a CPU retriever, and vice versa.
+                    self.vec = self.vec.to(target_dtype)
+                    self.slots = self.slots.to(target_dtype)
+                    self.tokens = self.tokens.to(target_dtype)
+                    if r.vectors is None:
+                        r.vectors = f.get_tensor("retriever_vectors").to(target_dtype)
+                    return
 
         texts = [row["text"] for row in rows]
         n = len(texts)
@@ -336,7 +340,10 @@ class InteractionIndex:
                 r.vectors = rv_buf
         self.idf = inverse_frequency(self.ids, len(r.model.tokenizer))
         if cache:
-            _save_safetensors_atomic({name: getattr(self, name).cpu() for name in fields}, cache, self.key)
+            tensors = {name: getattr(self, name).cpu() for name in fields}
+            if r.vectors is not None:
+                tensors["retriever_vectors"] = r.vectors.cpu()
+            _save_safetensors_atomic(tensors, cache, self.key)
 
     def prepare(self, texts, pool=None, saved=None):
         """One E5 pass supplies both dense retrieval and token features. saved is for teacher rows only."""
@@ -507,7 +514,7 @@ class InteractionScorer(nn.Module):
             model_fn = self.model
             if not self.training and self._compile and batch.index.is_cuda:
                 if self._compiled_model is None:
-                    self._compiled_model = torch.compile(self.model)
+                    self._compiled_model = torch.compile(self.model, dynamic=True)
                 model_fn = self._compiled_model
             return model_fn(batch.query.float(), slots, self.standardized(batch), valid,
                             evidence=extra, projected=cached)
@@ -665,10 +672,12 @@ class InteractionMatcher:
             items.append((texts[i], order(candidates, texts[i], m.seed)))
         return items
 
-    def review(self, texts, batch, probabilities, answers, hard, count):
+    def review(self, texts, batch, probabilities, answers, hard, count, *, batch_size=32, batch_tokens=65536):
         items = self.review_items(texts, batch, probabilities, answers, hard, count)
         model = self.table.m.set_model if self.reviewer is None else self.reviewer
-        return model.probabilities(items)
+        if (batch_size, batch_tokens) == (32, 65536):
+            return model.probabilities(items)
+        return model.probabilities(items, batch_size=batch_size, batch_tokens=batch_tokens)
 
     def _predict_indices(self, part_texts, cand_lists, benefit, batch_size, batch_tokens, pretokenized=None):
         cfg = self.reviewer.cfg
@@ -723,14 +732,17 @@ class InteractionMatcher:
 
         out = []
         if not use_indices:
-            cut = self.reviewer.cfg.get("threshold", benefit.threshold) if hasattr(self.reviewer, "cfg") else benefit.threshold
+            cfg = getattr(self.reviewer, "cfg", None) or {}
+            cal = cfg.get("calibration", {"a": 1.0, "b": 0.0})
+            cut = benefit.threshold if (cal.get("a") == 1.0 and cal.get("b") == 0.0) else cfg.get("threshold", benefit.threshold)
             for part, batch, p, risk in blocks:
                 widths = benefit.choose(part, batch, p, risk).tolist()
                 bypass_idx = [i for i, w in enumerate(widths) if w == 0]
                 review_idx = [i for i, w in enumerate(widths) if w > 0]
                 answers = self.answers(batch.index, p, threshold=benefit.policy.skip_threshold)
                 if not bypass_idx:
-                    scores = self.review(part, batch, p, answers, review_idx, widths)
+                    scores = self.review(part, batch, p, answers, review_idx, widths,
+                                         batch_size=batch_size, batch_tokens=batch_tokens)
                     del batch, p, risk
                     out.extend([pair for pair in row if pair[1] >= cut] for row in scores)
                 else:
@@ -738,7 +750,8 @@ class InteractionMatcher:
                     for i in bypass_idx:
                         block_out[i] = answers[i]
                     if review_idx:
-                        scores = self.review(part, batch, p, answers, review_idx, [widths[i] for i in review_idx])
+                        scores = self.review(part, batch, p, answers, review_idx, [widths[i] for i in review_idx],
+                                             batch_size=batch_size, batch_tokens=batch_tokens)
                         for i, row in zip(review_idx, scores, strict=True):
                             block_out[i] = [pair for pair in row if pair[1] >= cut]
                     del batch, p, risk

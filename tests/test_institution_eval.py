@@ -160,11 +160,14 @@ def test_measure_decouples_base_from_fast_and_times_uncached_models(job, tmp_pat
     def pool(_):
         yield "pool"
 
+    fake_lexical = SimpleNamespace(pool=pool)
+
     class FakeFast:
-        def __init__(self, rdir, fdir, device=None, records_rows=None):
-            self.lexical = SimpleNamespace(pool=pool)
+        def __init__(self, rdir, fdir, device=None, *, lexical=None, records_rows=None, retriever_vectors=None):
+            assert lexical is fake_lexical and retriever_vectors is shared_vecs
+            self.lexical = fake_lexical
             self.router = BenefitRouter()
-            m = SimpleNamespace(set_model=mutated_fast_set_model, retriever=SimpleNamespace(vectors=shared_vecs, ids=["r0"]))
+            m = SimpleNamespace(set_model=mutated_fast_set_model, retriever=SimpleNamespace(vectors=retriever_vectors, ids=["r0"]))
             self.engine = SimpleNamespace(table=SimpleNamespace(m=m), scorer="scorer")
 
         def match(self, texts, pool=None):
@@ -173,9 +176,9 @@ def test_measure_decouples_base_from_fast_and_times_uncached_models(job, tmp_pat
 
     class FakeMatcher:
         def __init__(self, rdir, ret, sm, device=None, *, lexical=None, records_rows=None, skip_retriever_encode=False):
-            assert skip_retriever_encode is True and lexical is not None
+            assert skip_retriever_encode is False and lexical is fake_lexical
             self.set_model = pristine_base_set_model
-            self.retriever = SimpleNamespace(vectors=None, ids=["r0"])
+            self.retriever = SimpleNamespace(vectors=shared_vecs, ids=["r0"])
 
     def fake_load_reviewer(base_sm, *args, **kw):
         # Must receive pristine Phase 4 set_model, NEVER FastMatcher's in-place mutated reviewer!
@@ -196,6 +199,7 @@ def test_measure_decouples_base_from_fast_and_times_uncached_models(job, tmp_pat
 
     monkeypatch.setattr(job, "selection", lambda f: (ref, audit))
     monkeypatch.setattr(job, "RECORDS_SHA", sha256(rec_path))
+    monkeypatch.setattr(job, "LexicalIndex", lambda rows: fake_lexical)
     monkeypatch.setattr(job, "FastMatcher", FakeFast)
     monkeypatch.setattr(job, "Matcher", FakeMatcher)
     monkeypatch.setattr(job, "load_reviewer", fake_load_reviewer)

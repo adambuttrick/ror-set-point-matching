@@ -199,6 +199,7 @@ def _write_chunk(f, out_rows):
     f.write("".join(_dumps_line(r) for r in out_rows))
     f.flush()
     os.fsync(f.fileno())
+    return time.perf_counter()
 
 
 def main():
@@ -292,9 +293,9 @@ def main():
                     return
                 fut, n_rows, t0 = pending
                 pending = None
-                fut.result()
+                t_done = fut.result()
                 done += n_rows
-                dt = max(time.perf_counter() - t0, 1e-6)
+                dt = max(t_done - t0, 1e-6)
                 print(f"{done} rows done: {n_rows} in {dt:.1f} s, {n_rows / dt:.0f} each second",
                       file=sys.stderr, flush=True)
 

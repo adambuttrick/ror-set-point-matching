@@ -8,6 +8,7 @@ from safetensors.torch import load_file
 
 from interaction_synthetic import synthetic_stage
 from interaction_teacher import examples
+from strict_prepare import foundation_dir
 from ror_set_point.common.io import read_jsonl, sha256
 from ror_set_point.common.sampling import reserve_for_gate
 from ror_set_point.common.text import text_key
@@ -61,16 +62,18 @@ def teacher_rows(table, folder, *, with_texts=False, with_all=False, stage1=None
 def labelled_rows(table, pool, timing, *, held_out, with_texts=False, with_all=False, root=None):
     """Align human labels with scores from the set model that held out each training string."""
     base = _root_path(root)
-    skip = set(map(text_key, timing))
-    rows = [r for r in read_jsonl(str(base / "training_data/set_data/stage2.jsonl.gz")) if text_key(r["s"]) not in skip]
+    skip = {k for s in timing if (k := text_key(s))}
+    rows = [r for r in read_jsonl(str(base / "training_data/set_data/stage2.jsonl.gz"))
+            if not ((k := text_key(r["s"])) and k in skip)]
     texts = [r["s"] for r in rows]
     x = table.prepare(texts, pool)
-    cfg_path = base / "set_model/model/set_model_config.json"
-    if not cfg_path.is_file():
-        cfg_path = base / "set_model/set_model_config.json"
+    cfg_path = foundation_dir(base, "set_model") / "set_model_config.json"
     with open(str(cfg_path)) as f:
         cal = json.load(f)["calibration"]
-    oof = {r["k"]: r for r in read_jsonl(str(base / "training_data/set_model/oof.jsonl.gz"))}
+    oof_path = base / "training_data/set_model/oof.jsonl.gz"
+    if not oof_path.is_file() and (base / "set_model/oof.jsonl.gz").is_file():
+        oof_path = base / "set_model/oof.jsonl.gz"
+    oof = {r["k"]: r for r in read_jsonl(str(oof_path))}
     y, teachers = [], []
     ids = table.m.retriever.ids
     for r, ix in zip(rows, x.index.tolist(), strict=True):

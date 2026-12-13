@@ -1,20 +1,13 @@
 """Train the candidate scorer and estimate disagreement for reviewer training."""
-import hashlib
 import math
 
 import torch
 import torch.nn.functional as F
 
-from ror_set_point.common.text import text_key
+from ror_set_point.common.sampling import reserve_for_gate
 from ror_set_point.inference.interaction import InteractionScorer
 from ror_set_point.inference.interaction_alignment import AlignedInputs
 from ror_set_point.inference.match import chunks
-
-
-def reserve_for_gate(text):
-    """Keep a deterministic tenth of normalized strings out of both scorer training stages."""
-    digest = hashlib.sha256(text_key(text).encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "big") % 10 == 0
 
 
 def set_loss(logits, target, valid):
@@ -71,12 +64,12 @@ def gate_data(model, records, batch, teacher, hold):
     return model.gate_inputs(x, z), disagree.float()
 
 
-def train_scorer(records, stages, seed=1363, table=None):
+def train_scorer(records, stages, seed=1363, table=None, *, align_k=8, align_dense_k=6):
     """stages comprises (inputs, training targets, teacher probabilities, gate split mask) tuples."""
     if table is None:
         raise ValueError("train_scorer requires an aligned InteractionIndex table")
     torch.manual_seed(seed)
-    model = InteractionScorer(table).to(records.device)
+    model = InteractionScorer(table, align_k=align_k, align_dense_k=align_dense_k).to(records.device)
     sample, _, _, reserved = stages[0]
     values = sample.features[(~reserved[:, None]) & (sample.index >= 0)].float()
     model.mean.copy_(values.mean(0))
@@ -108,7 +101,8 @@ def train_scorer(records, stages, seed=1363, table=None):
     return model.eval()
 
 
-def _prepare_replay_batch(table, rows, is_ranking, pool=None):
+def _prepare_replay_batch(table, rows, is_ranking, pool=None, held_out=()):
+    held_set = set(held_out)
     parts = [table.prepare([r["s"] for r in part], pool=pool) for part in chunks(rows, 10000)]
     batch = AlignedInputs.join(parts)
     ids = table.m.retriever.ids
@@ -139,7 +133,7 @@ def _prepare_replay_batch(table, rows, is_ranking, pool=None):
                 n_row.append(False)
                 continue
             rid = ids[j]
-            if mask_by_id.get(rid, 1) == 0:
+            if rid in held_set or mask_by_id.get(rid, 1) == 0:
                 t_row.append(-1.0)
                 o_row.append(False)
                 n_row.append(False)
@@ -162,11 +156,11 @@ def _prepare_replay_batch(table, rows, is_ranking, pool=None):
 
 
 def replay_scorer(model, table, ranking_rows, background_rows, *,
-                  epochs=2, lr=5e-5, batch_size=128, margin=0.5, seed=1363, pool=None):
+                  epochs=2, lr=5e-5, batch_size=128, margin=0.5, seed=1363, pool=None, held_out=()):
     """Fine-tune an InteractionScorer on shortlist-omission rows paired with background rows.
 
     Applies set_loss plus pairwise margin loss between omitted gold positives and active shortlist
-    negatives while strictly respecting m = 0 holdout masks.
+    negatives while strictly respecting m = 0 holdout masks and any outer held_out IDs.
     """
     ranking_rows = list(ranking_rows)
     background_rows = list(background_rows)
@@ -180,11 +174,14 @@ def replay_scorer(model, table, ranking_rows, background_rows, *,
     model.table = table
     model.projected_slots = model.projected_tokens = model.projected_tokens_scale = None
     is_ranking = [True] * len(ranking_rows) + [False] * len(background_rows)
-    batch, targets, omitted_mask, neg_mask = _prepare_replay_batch(table, rows, is_ranking, pool=pool)
+    batch, targets, omitted_mask, neg_mask = _prepare_replay_batch(
+        table, rows, is_ranking, pool=pool, held_out=held_out,
+    )
     records = table.slots
     n_rows = len(rows)
     steps = math.ceil(n_rows / batch_size) * epochs
     warm = max(1, steps // 10)
+    model.model.requires_grad_(True)
     opt = torch.optim.AdamW(model.model.parameters(), lr=lr, weight_decay=.02, fused=records.is_cuda)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda t: min((t + 1) / warm, (steps - t) / max(1, steps - warm)))
     model.train()
@@ -213,7 +210,7 @@ def replay_scorer(model, table, ranking_rows, background_rows, *,
             raise ValueError("non-finite replay scorer loss")
     if not all(p.isfinite().all().item() for p in model.model.parameters()):
         raise ValueError("non-finite replay scorer parameters")
-    model.eval()
+    model.eval().requires_grad_(False)
     model.project_records()
     return model
 

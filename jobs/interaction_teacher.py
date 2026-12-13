@@ -17,11 +17,12 @@ from ror_set_point.inference.retriever import weights_sha256
 
 
 def examples(path, limit, *, with_masks=False):
-    skip = {text_key(s) for s in timing_texts(read_jsonl(path))}
+    skip = {k for s in timing_texts(read_jsonl(path)) if (k := text_key(s))}
     seen = set()
     for r in read_jsonl(path):
         s = r["s"]
-        if r["src"] != "teacher" or s in seen or text_key(s) in skip:
+        k = text_key(s)
+        if r["src"] != "teacher" or s in seen or (k and k in skip):
             continue
         seen.add(s)
         if with_masks:

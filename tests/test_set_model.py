@@ -389,10 +389,11 @@ def test_token_batches_isolate_outliers():
 def test_rowwise_fp8_linear_math_and_wrapping(monkeypatch):
     torch.manual_seed(0)
 
-    def fake_scaled_mm(a_fp8, b_fp8_t, scale_a, scale_b, out_dtype=None):
+    def fake_scaled_mm(a_fp8, b_fp8_t, scale_a, scale_b, out_dtype=None, use_fast_accum=False):
         assert a_fp8.dtype == torch.float8_e4m3fn and b_fp8_t.dtype == torch.float8_e4m3fn
         assert a_fp8.is_contiguous() and b_fp8_t.stride(0) == 1
         assert scale_a.shape == (a_fp8.shape[0], 1) and scale_b.shape == (1, b_fp8_t.shape[1])
+        assert out_dtype == torch.bfloat16 and use_fast_accum is True
         out = (a_fp8.float() @ b_fp8_t.float()) * (scale_a * scale_b)
         return out.to(out_dtype) if out_dtype is not None else out
 

@@ -216,7 +216,6 @@ class LexicalIndex:
         self.pre_start = np.concatenate([[0], np.cumsum(np.bincount(pt, minlength=len(vocab)))])
         self.var_tok, self.var_start, self.var_len = tok.astype(np.int32), start, length
         idf_get = self.idf.get
-        self.var_rec = np.fromiter((rec for rec, _ in self.variants), np.int32, n)
         # Use Python sum() rather than np.bincount so tie-breaking matches lexical()'s float accumulation bit-for-bit.
         self.var_tot = np.fromiter((sum([idf_get(w, 0.0) for w in t]) for _, t in self.variants), np.float64, n)
         self.df, self.idf_of, self.cut = df, idf, cut
@@ -345,7 +344,7 @@ class LexicalIndex:
         """workers forked processes for top_many, to keep between calls (not on Windows)."""
         _set_index(self)
         gc.freeze()
-        return multiprocessing.get_context("fork").Pool(workers, _init_worker, (self,))
+        return _FrozenPool(multiprocessing.get_context("fork").Pool(workers, _init_worker, (self,)))
 
     def top_many(self, texts, k=10, workers=1, chunk=256, pool=None):
         """top() for each text. workers > 1 gives parts of chunk texts to forked processes (not on Windows). pool:
@@ -370,3 +369,23 @@ class LexicalIndex:
         """As submit, returning offsets into ror_ids for consumers sharing the record order."""
         tasks = ((texts[i:i + chunk], k) for i in range(0, len(texts), chunk))
         return itertools.chain.from_iterable(pool.imap(_index_part, tasks))
+
+
+class _FrozenPool:
+    """Delegate to a forked multiprocessing.Pool and unfreeze parent GC on context exit."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self._inner
+
+    def __exit__(self, *exc):
+        try:
+            return self._inner.__exit__(*exc)
+        finally:
+            gc.unfreeze()

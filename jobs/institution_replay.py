@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 
 from institution_folds import AUDIT_SHA, RECORDS_SHA, checked
@@ -13,15 +14,16 @@ from replay_inputs import check_mix, load
 from strict_prepare import check_fit, foundation_dir
 from ror_set_point.common.exclusions import held_out_records
 from ror_set_point.common.io import content_sha256, read_jsonl, sha256, write_manifest
-from ror_set_point.common.records import read_records, records_file
-from ror_set_point.common.sampling import digest_set, sample_replay_arms, timing_texts
-from ror_set_point.inference.benefit import BenefitRouter
+from ror_set_point.common.records import load_records, read_records, records_file
+from ror_set_point.common.sampling import digest_set, reserve_for_gate, sample_replay_arms, timing_texts
+from ror_set_point.inference.benefit import BenefitRouter, Policy
 from ror_set_point.inference.fast import MODEL_FILES
 from ror_set_point.inference.interaction import InteractionIndex, InteractionMatcher
+from ror_set_point.inference.lexical import LexicalIndex
 from ror_set_point.inference.match import Matcher
 from ror_set_point.inference.reviewer import load_reviewer, new_reviewer, save_reviewer
-from ror_set_point.inference.set_model import SetMatcher
-from ror_set_point.training.interaction import replay_scorer
+from ror_set_point.inference.set_model import SetMatcher, cuda_amp_dtype
+from ror_set_point.training.interaction import fit_reviewer_calibration, replay_scorer
 from ror_set_point.training.set_model.packed import train_packed
 
 
@@ -34,7 +36,22 @@ _DEFAULT = object()
 sample = sample_replay_arms
 
 
-def fit_single(original, rows, scorer, out, seed, name="hard", *, model_dir=None):
+def _fit_post_replay_calibration(student, cal_rows):
+    student.model.eval()
+    dev = getattr(student, "device", None)
+    is_cuda = getattr(dev, "type", "") == "cuda"
+    amp_dtype = cuda_amp_dtype() if is_cuda else torch.bfloat16
+    with torch.no_grad(), torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=is_cuda):
+        raw_scores = student.scores([(r["s"], r["c"]) for r in cal_rows])
+    logits, targets, masks = [], [], []
+    for row, scores in zip(cal_rows, raw_scores, strict=True):
+        logits.extend(scores)
+        targets.extend(row["y"])
+        masks.extend(row.get("m", [1] * len(row["c"])))
+    return fit_reviewer_calibration(logits, targets, masks)
+
+
+def fit_single(original, rows, scorer, out, seed, name="hard", *, model_dir=None, cal_rows=None):
     """Train a single reviewer arm without the matched random ablation."""
     model_root = MODEL if model_dir is None else Path(model_dir)
     lengths = original.packer.plan([(r["s"], r["c"]) for r in rows]).length.tolist()
@@ -47,12 +64,14 @@ def fit_single(original, rows, scorer, out, seed, name="hard", *, model_dir=None
     save_reviewer(student, path, foundation_dir(model_root, "set_model"), scorer)
     stats = dict(**log, rows=len(rows), tokens=sum(lengths),
                  candidates=sum(len(r["c"]) for r in rows), active=sum(sum(r["m"]) for r in rows))
+    if cal_rows:
+        stats["calibration"] = _fit_post_replay_calibration(student, cal_rows)
     print("Reviewer fit", seed, name, stats, flush=True)
     del student
     return stats
 
 
-def fit_pair(original, arms, scorer, out, seed, *, model_dir=None):
+def fit_pair(original, arms, scorer, out, seed, *, model_dir=None, cal_rows=None):
     """Use the same initial weights, row permutation, optimizer steps and rate schedule."""
     model_root = MODEL if model_dir is None else Path(model_dir)
     lengths = {name: original.packer.plan([(r["s"], r["c"]) for r in rows]).length.tolist()
@@ -69,6 +88,8 @@ def fit_pair(original, arms, scorer, out, seed, *, model_dir=None):
         save_reviewer(student, path, foundation_dir(model_root, "set_model"), scorer)
         stats[name] = dict(**log, rows=len(rows), tokens=sum(lengths[name]),
                            candidates=sum(len(r["c"]) for r in rows), active=sum(sum(r["m"]) for r in rows))
+        if cal_rows and name == "hard" and seed == SEEDS[0]:
+            stats[name]["calibration"] = _fit_post_replay_calibration(student, cal_rows)
         print("Reviewer fit", seed, name, stats[name], flush=True)
         del student
     if any(stats["hard"][k] != stats["random"][k] for k in ("rows", "candidates", "steps")):
@@ -76,15 +97,29 @@ def fit_pair(original, arms, scorer, out, seed, *, model_dir=None):
     return stats
 
 
-def run_replay_scorer(records, model_dir, scorer, ranking_rows, shared_rows, out_path, seed=SEEDS[0], *, workers=None):
+def run_replay_scorer(records, model_dir, scorer, ranking_rows, shared_rows, out_path, seed=SEEDS[0], *,
+                      held_out=(), workers=None):
     """Fine-tune the first-pass scorer on shortlist-omission rows paired with shared background rows."""
     model_root = Path(model_dir)
     n_workers = workers if workers is not None else int(os.environ.get("WORKERS") or min(16, max(1, (os.cpu_count() or 2) - 1)))
-    m = Matcher(records, str(foundation_dir(model_root, "retriever")), None, device="cuda", skip_retriever_encode=True)
-    table = InteractionIndex(m, records, aligned=True)
-    engine = InteractionMatcher.load(table, scorer)
-    with m.lexical.pool(n_workers) as pool:
-        replay_scorer(engine.scorer, table, ranking_rows, shared_rows, seed=seed, pool=pool)
+    with safe_open(scorer, framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+    query_tokens = int(meta.get("query_tokens", 48))
+    record_tokens = int(meta.get("record_tokens", 48))
+    align_k = int(meta.get("align_k", 8))
+    align_dense_k = int(meta.get("align_dense_k", 6))
+    rows = load_records(records)
+    lexical = LexicalIndex(rows)
+    with lexical.pool(n_workers) as pool:
+        m = Matcher(records, str(foundation_dir(model_root, "retriever")), None, device="cuda",
+                    lexical=lexical, records_rows=rows, skip_retriever_encode=True)
+        table = InteractionIndex(
+            m, records, aligned=True, rows=rows,
+            query_tokens=query_tokens, record_tokens=record_tokens,
+            align_k=align_k, align_dense_k=align_dense_k,
+        )
+        engine = InteractionMatcher.load(table, scorer)
+        replay_scorer(engine.scorer, table, ranking_rows, shared_rows, seed=seed, pool=pool, held_out=held_out)
     save_file(engine.scorer.cpu().state_dict(), str(out_path), metadata=table.key)
     return Path(out_path)
 
@@ -126,6 +161,9 @@ def main(argv=None):
     ap.add_argument("--replay-scorer", action="store_true",
                     default=os.environ.get("REPLAY_SCORER", "0") == "1",
                     help="fine-tune the interaction scorer on mined ranking omissions before packaging")
+    ap.add_argument("--calibrate-reviewer", action="store_true",
+                    default=os.environ.get("CALIBRATE_REVIEWER", "0") == "1",
+                    help="fit post-replay out-of-fold Platt calibration on reserved gate strings")
     a = ap.parse_args(argv)
 
     verify = os.environ.get("STRICT_VERIFY_RELEASE", "1") != "0"
@@ -140,9 +178,6 @@ def main(argv=None):
     audit_digest = sha256(audit_path)
     fit_dir = Path(os.environ["FIT"]) if os.environ.get("FIT") else None
     scorer, original = check_fit(model_dir, fit_dir)
-    fit_cal = None
-    if fit_dir is not None and (fit_dir / "fit.json").is_file():
-        fit_cal = json.loads((fit_dir / "fit.json").read_text()).get("reviewer", {}).get("calibration")
     dataset = Path("/dataset/data/institution_mining")
     digest = None
     if os.environ.get("MINED"):
@@ -154,14 +189,22 @@ def main(argv=None):
     eligible, hard = load(dataset, train / "stage2.jsonl.gz", timing, held, audit_digest,
                           manifest_sha=digest, verify_release=verify)
 
-    custom_run = digest is not None or not verify
+    cal_rows = None
+    if a.calibrate_reviewer:
+        cal_rows = [r for r in eligible if reserve_for_gate(r["s"])]
+        eligible = [r for r in eligible if not reserve_for_gate(r["s"])]
+        hard = hard & {r["k"] for r in eligible}
+        if not cal_rows or not eligible or not hard:
+            raise ValueError("insufficient reserved rows for post-replay reviewer calibration")
+
+    custom_run = digest is not None or not verify or a.calibrate_reviewer
     seeds = (SEEDS[0],) if a.primary_only else SEEDS
     draws = [
         (seed, *sample(eligible, hard, seed, exclude_normalized_hard=custom_run, allow_smaller_shared=custom_run))
         for seed in seeds
     ]
     _, primary_arms, primary_trial = draws[0]
-    if digest is None and verify:
+    if digest is None and verify and not a.calibrate_reviewer:
         check_mix(dataset.parent / "institution_replay", primary_arms["hard"])
 
     active_scorer = scorer
@@ -169,9 +212,19 @@ def main(argv=None):
     if a.replay_scorer:
         ranking_rows = list(read_jsonl(str(dataset / "ranking.jsonl.gz")))
         if ranking_rows:
+            all_path = dataset / "all.jsonl.gz"
+            if all_path.is_file():
+                want_keys = {r["k"] for r in ranking_rows}
+                by_key = {ex["k"]: ex for ex in read_jsonl(str(all_path)) if ex["k"] in want_keys}
+                for r in ranking_rows:
+                    ex = by_key.get(r["k"])
+                    if ex is not None:
+                        r.setdefault("shortlist", ex.get("shortlist", ()))
+                        r.setdefault("omitted", ex.get("errors", {}).get("shortlist_omission", ()))
             shared_rows = primary_arms["hard"][:primary_trial["shared"]]
             active_scorer = run_replay_scorer(
-                records, model_dir, scorer, ranking_rows, shared_rows, out / "scorer.safetensors", seed=SEEDS[0],
+                records, model_dir, scorer, ranking_rows, shared_rows, out / "scorer.safetensors",
+                seed=SEEDS[0], held_out=held,
             )
             scorer_replayed = True
 
@@ -187,22 +240,28 @@ def main(argv=None):
                     scorer_sha256=sha256(active_scorer), original_sha256=sha256(original))
     (out / "model").mkdir(exist_ok=True)
     checkpoints = {}
+    fitted_cal = None
     for seed, arms, trial in draws:
         print("Matched draws", seed, trial, flush=True)
+        seed_cal = cal_rows if seed == SEEDS[0] else None
         if a.primary_only:
             trial["fit"] = {"hard": fit_single(teacher, arms["hard"], active_scorer, out, seed,
-                                               name="hard", model_dir=model_dir)}
+                                               name="hard", model_dir=model_dir, cal_rows=seed_cal)}
             path = checkpoint(out, "hard", seed)
             checkpoints[str(path.relative_to(out))] = sha256(path)
         else:
-            trial["fit"] = fit_pair(teacher, arms, active_scorer, out, seed, model_dir=model_dir)
+            trial["fit"] = fit_pair(teacher, arms, active_scorer, out, seed, model_dir=model_dir, cal_rows=seed_cal)
             for name in arms:
                 path = checkpoint(out, name, seed)
                 checkpoints[str(path.relative_to(out))] = sha256(path)
+        if seed == SEEDS[0] and "calibration" in trial["fit"]["hard"]:
+            fitted_cal = trial["fit"]["hard"]["calibration"]
         training["trials"].append(trial)
+    if fitted_cal is not None:
+        training["calibration"] = fitted_cal
     (out / "training.json").write_text(json.dumps(training, indent=2, allow_nan=False))
     (out / "checkpoints.json").write_text(json.dumps(checkpoints, indent=2))
-    router = BenefitRouter(calibration=fit_cal) if fit_cal is not None else None
+    router = BenefitRouter(policy=Policy(threshold=0.5), calibration=fitted_cal) if fitted_cal is not None else None
     package(model_dir, out, active_scorer, records_sha=rec_digest, audit_sha=audit_digest, router=router)
 
 

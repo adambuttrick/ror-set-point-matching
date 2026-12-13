@@ -51,18 +51,24 @@ Use `--fast` only with `run`. Omit `--retriever`, `--set-model` and `--record-ve
 
 ### Python example
 
-Keep one matcher and one worker pool for all input batches. Pass `fast_cache` to reuse the pre-projected record index across runs.
+Fork the lexical worker pool before loading CUDA models, and keep one matcher and one worker pool for all input batches. Pass `fast_cache` to reuse the pre-projected record index across runs.
 
 ```python
+from ror_set_point.common.records import load_records
 from ror_set_point.inference.fast import FastMatcher
+from ror_set_point.inference.lexical import LexicalIndex
 
-matcher = FastMatcher(
-    "dataset/data/ror_records",
-    "fast",
-    device="cuda",
-    fast_cache="fast_index.safetensors",
-)
-with matcher.lexical.pool(21) as pool:
+rows = load_records("dataset/data/ror_records")
+lexical = LexicalIndex(rows)
+with lexical.pool(21) as pool:
+    matcher = FastMatcher(
+        "dataset/data/ror_records",
+        "fast",
+        device="cuda",
+        fast_cache="fast_index.safetensors",
+        lexical=lexical,
+        records_rows=rows,
+    )
     answers = matcher.match(["University of Tokyo, Japan", "No affiliation"], pool=pool)
 ```
 
@@ -253,13 +259,13 @@ The table gives the speed for the 46,904 strings, in strings each second. The H2
 
 Install the `gpu` extra (`uv sync --extra gpu`, Linux and Python 3.12). It adds flash-attn. The set model uses five steps to score each batch.
 
-1. The encoder runs in bf16.
+1. The encoder runs in bf16 (or fp16 on pre-Ampere CUDA GPUs).
 2. The inputs of a batch are one after the other in one sequence, with no padding. A batch holds up to 65,536 tokens (`--batch-tokens`). The longest inputs go first.
 3. flash-attention 2 runs on each input. The global layers (one in three) read the whole input. The other layers read a window of 128 tokens.
 4. The CPU makes the next batch while the GPU runs the current batch. One CPU core makes batches for about 120,000 strings each second.
 5. torch.compile fuses the norms and the feed-forward blocks. The first batch takes a few seconds more. Use `--no-compile` to turn it off.
 
-Without flash-attn, the set model runs in padded batches of `--batch-size` strings, in bf16 with bf16 autocast. A set model with an encoder that is not ModernBERT also runs in this way.
+Without flash-attn, the set model runs in padded batches of `--batch-size` strings, in bf16 with bf16 autocast (or fp16 on pre-Ampere CUDA GPUs). A set model with an encoder that is not ModernBERT also runs in this way.
 
 The speed on 1 × NVIDIA H200, for the 40,000 strings of `openalex_sample` test and their candidates. Each input has 1,547 tokens on average, and 0.41 TFLOP of useful work (the matrix products, and attention in each input). The bf16 peak of the H200 is 989 TFLOP/s. The time is from the strings and the candidate IDs to the scores, after a first batch.
 

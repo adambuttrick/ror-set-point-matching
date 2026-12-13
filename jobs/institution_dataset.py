@@ -147,13 +147,15 @@ def export(out, human, examples, outer, reports, *, audit_sha=None):
                           retrieval_rows=sum(bool(ex["errors"]["retrieval_miss"]) for ex in examples))
 
 
-def merge(root, records, held_file, retrievers, miners, out):
+def merge(root, records, held_file, retrievers, miners, out, *, audit_file=None, mode="unseen"):
     verify = os.environ.get("STRICT_VERIFY_RELEASE", "1") != "0"
-    audit_file = root / "fit/audit.json"
+    if audit_file is None:
+        audit_file = Path(os.environ["AUDIT"]) if os.environ.get("AUDIT") else (root / "fit/audit.json")
     paths, outer = training_inputs(
         root, audit_file, held_file, records,
         audit_sha=AUDIT_SHA if verify else None,
         records_sha=RECORDS_SHA if verify else None,
+        require_strict=(mode == "unseen"),
     )
     audit_sha = sha256(audit_file)
     records_sha = content_sha256(records_file(records))
@@ -178,8 +180,13 @@ def merge(root, records, held_file, retrievers, miners, out):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("root", "records", "held-file", "retrievers", "miners", "out"):
+    for key in ("root", "records", "retrievers", "miners", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--held-file", default="")
+    parser.add_argument("--audit-file", type=Path)
+    parser.add_argument("--mode", choices=("unseen", "full"), default=os.environ.get("MODE", "unseen"))
     args = parser.parse_args()
-    print(merge(**vars(args))["totals"])
+    held = Path(args.held_file) if args.held_file else None
+    print(merge(args.root, args.records, held, args.retrievers, args.miners, args.out,
+                audit_file=args.audit_file, mode=args.mode)["totals"])
     print("MINED_SHA=" + sha256(args.out / "manifest.json"))

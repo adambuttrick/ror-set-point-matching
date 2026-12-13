@@ -39,7 +39,9 @@ case "$STEP" in
     merge)
         need "${E5_RUN:?fold retriever outputs}" "${MINE_RUN:?fold mining outputs}"
         describe_job
-        run py "$CODE/jobs/institution_dataset.py" --root "$FAST_ROOT/training_data" --records "$RECORDS"             --held-file "$HELD" --retrievers "$E5_RUN" --miners "$MINE_RUN" --out "$RUN"
+        run py "$CODE/jobs/institution_dataset.py" --root "$FAST_ROOT/training_data" --records "$RECORDS" \
+            --held-file "$HELD" --audit-file "$AUDIT" --mode "$MODE" \
+            --retrievers "$E5_RUN" --miners "$MINE_RUN" --out "$RUN"
         exit
         ;;
     *) die "unknown strict training step" ;;
@@ -70,5 +72,6 @@ else
     replay_args=()
     if [ "${PRIMARY_ONLY:-0}" = 1 ]; then replay_args+=(--primary-only); fi
     if [ "${REPLAY_SCORER:-0}" = 1 ]; then replay_args+=(--replay-scorer); fi
+    if [ "${CALIBRATE_REVIEWER:-0}" = 1 ]; then replay_args+=(--calibrate-reviewer); fi
     run "$PY" "$CODE/jobs/institution_replay.py" "${replay_args[@]}"
 fi

@@ -71,14 +71,21 @@ def prepare(model, records, held, output, *, step="replay", audit_path=None,
                     raise ValueError(f"{name} differs from the strict run")
             elif (model / rel).is_file():
                 checked(model / rel, digest)
+            elif (model / name).is_file():
+                checked(model / name, digest)
             elif (training / name).is_file():
                 checked(training / name, digest)
             else:
                 raise ValueError(f"{name} missing from foundation model")
-        else:
+        elif (training / name).is_file():
             checked(training / name, digest)
+        elif (model / name).is_file():
+            checked(model / name, digest)
+        else:
+            raise ValueError(f"{name} missing from foundation model")
     for name, folder in (("retriever", "retriever_data"), ("set_model", "set_data")):
-        summary = json.loads((training / name / "summary.json").read_text())
+        sum_path = (training / name / "summary.json") if (training / name / "summary.json").is_file() else (model / name / "summary.json")
+        summary = json.loads(sum_path.read_text())
         manifest = json.loads((training / folder / "manifest.json").read_text())
         if summary["data_sha256"] != manifest["sha256"]:
             raise ValueError(f"{name} was trained on different inputs")

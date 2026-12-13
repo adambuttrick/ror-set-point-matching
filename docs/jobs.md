@@ -72,7 +72,7 @@ See [phase 5](training-5-fast.md) to repeat training. Use the [test procedure](i
 
 The image is `ghcr.io/astral-sh/uv:0.12.1-python3.12-trixie` (`IMAGE` changes it). Each job has its own copy of the code. Thus a change to the code does not change a job that has started.
 
-The original data and scoring steps use the Python in the image. The merge step uses the project environment on a CPU. The steps on a GPU first make the project's environment with `uv sync --locked --extra gpu`. This takes 40 to 60 seconds. They stop when flash-attn does not import, because the set model would then run 5.6 times slower.
+The original data, merge and scoring steps use the Python in the image. The steps on a GPU first make the project's environment with `uv sync --locked --extra gpu`. This takes 40 to 60 seconds. They stop when flash-attn does not import, because the set model would then run 5.6 times slower.
 
 Set the options with environment variables (`-e NAME=value`). All steps share these settings.
 
@@ -145,6 +145,9 @@ The input can also be in a dataset repository. Mount it with `-v hf://datasets/<
 | `MODE` | `run` | `run`, `candidates` or `answer` ([inference.md](inference.md#match-in-two-steps)) |
 | `WORKERS` | The vCPUs for each GPU, minus 1 | Processes for the lexical index, for each GPU |
 | `FAST` | | Path to a fast model folder such as `/fast` (use with `MODE=run` only) |
+| `FAST_CACHE` | `$WORK/fast_index.safetensors` on multi-GPU fast runs | Optional path for the pre-projected fast index cache |
+| `ALLOW_NEW_RECORDS` | `0` | Set `1` to pass `--allow-new-records` when `RECORDS` uses a newer ROR release than the fast bundle |
+| `PARTITION` | `hash` | Multi-GPU routing mode for `jobs/shards.py` (`hash` or `contiguous`) |
 | `MATCH_ARGS` | | Other options of match, for example `--text-field affiliation --chunk-size 50000 --dedup-cache 200000` or `--fast-cache /bucket/index/fast_index.safetensors --fp8` |
 
 The step uses the vCPUs of the job's cgroup, not `nproc`. On an h200 job, `nproc` gives the 224 CPUs of the host.
@@ -162,7 +165,7 @@ For example, if the job writes 14,000 rows before a timeout, increase `--timeout
 On a machine with several GPUs, `match.sh` uses `jobs/shards.py` to start one process per GPU.
 
 1. The full matcher checks its retriever index once. In fast mode, `jobs/match.sh` builds the `--fast-cache` pre-projected record index once before starting the shards so each GPU loads the cached tensors instead of repeating E5 record encoding.
-2. By default (`jobs/shards.py --partition hash`), the script streams the input in one pass and routes each row by `crc32(text) % --gpus`. Identical strings land on the same GPU shard and share its `--dedup-cache` (default `200000` distinct strings across chunks, `0` turns it off). It writes `OUT.parts/order.bin` so the join restores the original input row order. Pass `--partition contiguous` to split consecutive rows instead (byte-balanced on line boundaries for uncompressed JSONL). A `.txt` input becomes JSON Lines rows with the line number as `id`, as match gives it.
+2. By default (`PARTITION=hash`, `jobs/shards.py --partition hash`), the script streams the input in one pass and routes each row by `crc32(text) % --gpus`. Identical strings land on the same GPU shard and share its `--dedup-cache` (default `200000` distinct strings across chunks, `0` turns it off). It writes `OUT.parts/order.bin` so the join restores the original input row order. Set `PARTITION=contiguous` (or `--partition contiguous` on `jobs/shards.py`) to split consecutive rows instead (byte-balanced on line boundaries for uncompressed JSONL). A `.txt` input becomes JSON Lines rows with the line number as `id`, as match gives it.
 3. Each process runs on its own GPU (honoring any existing `CUDA_VISIBLE_DEVICES` list), with its shard as `--input` and `OUT.parts/part-i.jsonl` as `--out`, with `--resume`.
 4. When all parts finish, `jobs/shards.py` joins them into `OUT` in exact input order and removes `OUT.parts`.
 
