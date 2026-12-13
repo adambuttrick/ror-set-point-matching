@@ -21,10 +21,17 @@ def _verify_release():
     return os.environ.get("STRICT_VERIFY_RELEASE", "1") != "0"
 
 
+def training_dir(model):
+    """Resolve training artifacts from either /fast/training_data or a flat train.sh output folder."""
+    model = Path(model)
+    td = model / "training_data"
+    return td if td.is_dir() else model
+
+
 def foundation_dir(model, prefix):
     """Resolve a foundation model folder from either a packaged fast bundle or a training directory."""
     model = Path(model)
-    for candidate in (model / prefix / "model", model / prefix, model / "training_data" / prefix / "model"):
+    for candidate in (model / prefix / "model", model / prefix, training_dir(model) / prefix / "model"):
         if (candidate / "config.json").is_file() or candidate.is_dir():
             if candidate == model / prefix and (model / prefix / "model").is_dir():
                 continue
@@ -42,7 +49,7 @@ def prepare(model, records, held, output, *, step="replay", audit_path=None,
     if expected_records_sha is _DEFAULT:
         expected_records_sha = os.environ.get("RECORDS_SHA", RECORDS_SHA) if verify else None
 
-    training = model / "training_data"
+    training = training_dir(model)
     audit = Path(audit_path) if audit_path is not None else training / "fit/audit.json"
     manifest_path = model / "manifest.json"
     if manifest_path.is_file():
@@ -128,7 +135,7 @@ def check_fit(model, fit=None, *, expected_fit_sha=_DEFAULT, expected_audit_sha=
     if expected_human_rows is _DEFAULT:
         expected_human_rows = int(os.environ.get("EXPECTED_HUMAN_ROWS", "16260")) if verify else None
     if fit is None:
-        fit = model / "training_data/fit"
+        fit = training_dir(model) / "fit"
         if expected_fit_sha is not None:
             checked(fit / "fit.json", expected_fit_sha)
         scorer = model / "scorer.safetensors"

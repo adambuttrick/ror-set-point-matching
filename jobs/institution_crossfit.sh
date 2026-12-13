@@ -8,9 +8,19 @@ source "$(dirname "$0")/lib.sh"
 [ "$(gpus)" = 1 ] || die "use one GPU per fold"
 # Read only the audited training rows. Each fold starts from the two base encoders.
 FAST_ROOT=${FAST_ROOT:-/fast}
-export FOUNDATION=${FOUNDATION:-$FAST_ROOT/training_data}
+MODE=${MODE:-unseen}
+case "$MODE" in unseen|full) ;; *) die "MODE must be unseen or full" ;; esac
+if [ -z "${FOUNDATION:-}" ]; then
+    if [ -d "$FAST_ROOT/training_data" ]; then FOUNDATION=$FAST_ROOT/training_data; else FOUNDATION=$FAST_ROOT; fi
+fi
+export MODE FOUNDATION
 export AUDIT=${AUDIT:-$FOUNDATION/fit/audit.json}
-export HELD=${HELD:-/dataset/data/affiliations_unseen_institutions/held_out_records.jsonl}
+if [ "$MODE" = unseen ]; then
+    HELD=${HELD:-/dataset/data/affiliations_unseen_institutions/held_out_records.jsonl}
+else
+    HELD=${HELD:-}
+fi
+export HELD
 if [ -z "$_CALLER_RECORDS" ]; then
     RECORDS=/dataset/data/ror_records
 fi
@@ -22,7 +32,8 @@ case "$STEP" in
     *) die "unknown training stage" ;;
 esac
 [ -e "$RECORDS/records.jsonl.gz" ] || [ -e "$RECORDS/records.jsonl" ] || [ -e "$RECORDS/train.jsonl" ]     || die "$RECORDS has no records.jsonl.gz, records.jsonl or train.jsonl"
-need "$AUDIT" "$HELD" "$FOUNDATION/retriever_data/train.jsonl.gz"     "$FOUNDATION/set_data/stage1.jsonl.gz" "$FOUNDATION/set_data/stage2.jsonl.gz"
+need "$AUDIT" "$FOUNDATION/retriever_data/train.jsonl.gz"     "$FOUNDATION/set_data/stage1.jsonl.gz" "$FOUNDATION/set_data/stage2.jsonl.gz"
+if [ "$MODE" = unseen ]; then need "$HELD"; fi
 [ ! -e "$FOLD_OUT" ] || die "choose a fresh fold output"
 describe_job
 setup_env

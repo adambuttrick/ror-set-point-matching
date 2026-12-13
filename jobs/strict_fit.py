@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from interaction import labelled_rows, mixed_stage
-from strict_prepare import check_labels, foundation_dir
+from strict_prepare import check_labels, foundation_dir, training_dir
 from train_reviewer import train as train_reviewer
 from ror_set_point.common.exclusions import held_out_records
 from ror_set_point.common.io import read_jsonl, sha256
@@ -35,7 +35,7 @@ def main():
     fast_root = Path(os.environ.get("FAST_ROOT", "/fast"))
     mode = os.environ.get("MODE", "unseen")
     root, out = os.environ["RECORDS"], Path(os.environ["RUN"])
-    stage1 = str(fast_root / "training_data/set_data/stage1.jsonl.gz")
+    stage1 = str(training_dir(fast_root) / "set_data/stage1.jsonl.gz")
     labels = out / "labels"
     if os.environ.get("LABELS"):
         labels = Path(os.environ["LABELS"])

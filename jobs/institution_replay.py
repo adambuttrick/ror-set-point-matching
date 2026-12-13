@@ -11,7 +11,7 @@ from safetensors.torch import save_file
 
 from institution_folds import AUDIT_SHA, RECORDS_SHA, checked
 from replay_inputs import check_mix, load
-from strict_prepare import check_fit, foundation_dir
+from strict_prepare import check_fit, foundation_dir, training_dir
 from ror_set_point.common.exclusions import held_out_records
 from ror_set_point.common.io import content_sha256, read_jsonl, sha256, write_manifest
 from ror_set_point.common.records import load_records, read_records, records_file
@@ -183,7 +183,7 @@ def main(argv=None):
     if os.environ.get("MINED"):
         dataset = Path(os.environ["MINED"])
         digest = os.environ["MINED_SHA"]
-    train = model_dir / "training_data/set_data"
+    train = training_dir(model_dir) / "set_data"
     timing = timing_texts(read_jsonl(str(train / "stage1.jsonl.gz")))
     held = held_out_records(os.environ["HELD"]) if os.environ.get("HELD") else set()
     eligible, hard = load(dataset, train / "stage2.jsonl.gz", timing, held, audit_digest,

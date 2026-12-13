@@ -212,6 +212,7 @@ def main():
     model = SetModel(load_encoder(
         a.base, a.base_revision,
         attn_implementation="flash_attention_2" if use_packed else None,
+        compile=False,
     )).to(dev)
     summary = {"settings": settings, "packed": use_packed, "params": sum(p.numel() for p in model.parameters()),
                "data_sha256": manifest["sha256"]}

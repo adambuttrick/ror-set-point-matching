@@ -25,7 +25,13 @@ def main():
     out = Path(os.environ["FOLD_OUT"])
     records = os.environ["RECORDS"]
     audit_file = Path(os.environ["AUDIT"])
-    paths, outer = training_inputs(Path(os.environ["FOUNDATION"]), audit_file, Path(os.environ["HELD"]), records)
+    mode = os.environ.get("MODE", "unseen")
+    held_env = os.environ.get("HELD", "")
+    held_path = Path(held_env) if held_env else None
+    paths, outer = training_inputs(
+        Path(os.environ["FOUNDATION"]), audit_file, held_path, records,
+        require_strict=(mode == "unseen"),
+    )
     audit_sha = sha256(audit_file)
     records_sha = content_sha256(records_file(records))
     initial, train, target, info, counts = build(

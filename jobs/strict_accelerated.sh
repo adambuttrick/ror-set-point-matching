@@ -19,8 +19,13 @@ if [ "$MODE" = unseen ]; then
 else
     HELD=${HELD:-}
 fi
-AUDIT=${AUDIT:-$FAST_ROOT/training_data/fit/audit.json}
-export FAST_ROOT MODE RECORDS HELD AUDIT STEP
+if [ -d "$FAST_ROOT/training_data" ]; then
+    TRAIN_ROOT=$FAST_ROOT/training_data
+else
+    TRAIN_ROOT=$FAST_ROOT
+fi
+AUDIT=${AUDIT:-$TRAIN_ROOT/fit/audit.json}
+export FAST_ROOT TRAIN_ROOT MODE RECORDS HELD AUDIT STEP
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2} RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-12}
 [ -e "$RECORDS/records.jsonl.gz" ] || [ -e "$RECORDS/records.jsonl" ] || [ -e "$RECORDS/train.jsonl" ]     || die "$RECORDS has no records.jsonl.gz, records.jsonl or train.jsonl"
 need "$AUDIT"
@@ -39,7 +44,7 @@ case "$STEP" in
     merge)
         need "${E5_RUN:?fold retriever outputs}" "${MINE_RUN:?fold mining outputs}"
         describe_job
-        run py "$CODE/jobs/institution_dataset.py" --root "$FAST_ROOT/training_data" --records "$RECORDS" \
+        run py "$CODE/jobs/institution_dataset.py" --root "$TRAIN_ROOT" --records "$RECORDS" \
             --held-file "$HELD" --audit-file "$AUDIT" --mode "$MODE" \
             --retrievers "$E5_RUN" --miners "$MINE_RUN" --out "$RUN"
         exit
@@ -57,12 +62,12 @@ if [ "$STEP" = fit ]; then
         mkdir -p "$RUN/labels"
         RET_DIR=$FAST_ROOT/retriever
         if [ -d "$RET_DIR/model" ]; then RET_DIR=$RET_DIR/model
-        elif [ -d "$FAST_ROOT/training_data/retriever/model" ]; then RET_DIR=$FAST_ROOT/training_data/retriever/model; fi
+        elif [ -d "$TRAIN_ROOT/retriever/model" ]; then RET_DIR=$TRAIN_ROOT/retriever/model; fi
         SM_DIR=$FAST_ROOT/set_model
         if [ -d "$SM_DIR/model" ]; then SM_DIR=$SM_DIR/model
-        elif [ -d "$FAST_ROOT/training_data/set_model/model" ]; then SM_DIR=$FAST_ROOT/training_data/set_model/model; fi
+        elif [ -d "$TRAIN_ROOT/set_model/model" ]; then SM_DIR=$TRAIN_ROOT/set_model/model; fi
         teacher_args=(--records "$RECORDS" --out "$RUN/labels" --limit "${TEACHER_LIMIT:-180000}"
-            --stage1 "$FAST_ROOT/training_data/set_data/stage1.jsonl.gz"
+            --stage1 "$TRAIN_ROOT/set_data/stage1.jsonl.gz"
             --retriever "$RET_DIR" --set-model "$SM_DIR")
         if [ -n "$HELD" ]; then teacher_args+=(--held-out "$HELD"); fi
         run "$PY" "$CODE/jobs/interaction_teacher.py" "${teacher_args[@]}"
