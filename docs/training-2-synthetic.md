@@ -1,17 +1,19 @@
 # Training phase 2: synthetic strings in non-Latin scripts
 
-Many affiliation strings are in a local script, for example Chinese, Russian or Arabic. Most ROR records have few or no names in these scripts, and the labeled data has few such strings for most institutions. In this phase, a language model writes affiliation strings in the local script for ROR records in 51 countries. The labels come from the record, so they are correct by construction. A blind check by a second model family measures the error rate.
+Affiliations often use a local script. Many ROR records have few names in that script. For some institutions, the labeled data has few local examples. A language model writes extra strings for records in 51 countries. Each string gets the label of the source record and any other records that the model says it names. A separate check measures errors.
 
-The dataset contains the result as the config `synthetic_non_latin` (133,757 strings). Do this phase to make the strings again, or to make strings for a different ROR release.
+The dataset contains 133,757 strings in `synthetic_non_latin`. Use this configuration to train the retriever and set model. Follow the steps below only to generate new strings.
+
+For the fast matcher, use the [strict exclusions](training-1-data.md#strings-that-training-does-not-use) in phases 3 and 4. They remove 2,871 strings with held-out labels and 8 more that match evaluation strings. This leaves 130,878 synthetic strings. The [difficult examples in phase 5](training-5-fast.md) come from human labels.
 
 ## Inputs
 
-- A records folder: `data/ror_records` of the dataset, or the output of [phase 1](training-1-data.md).
-- The [codex CLI](https://github.com/openai/codex), logged in. The released strings came from the model `gpt-6.1-sol` with reasoning effort `low`.
+- Use `data/ror_records` from the dataset or the records folder from [phase 1](training-1-data.md).
+- Sign in to the [Codex CLI](https://github.com/openai/codex). The released strings came from the model `gpt-6.1-sol` with reasoning effort `low`.
 
 ## Countries and scripts
 
-The records are the active and inactive records whose first place is in one of these countries:
+The script selects active and inactive records by the country of the first place in each record.
 
 | Script group | Countries |
 |---|---|
@@ -28,27 +30,27 @@ The records are the active and inactive records whose first place is in one of t
 uv run python -m ror_set_point.training.synthetic.generate batches --records dataset/data/ror_records --dir synthetic
 ```
 
-The records go in sha256 order of the ROR ID, 40 to a batch. Thus a part of the batches is a uniform sample. For ROR v2.14, this gives 32,605 records in 816 batches.
+The script sorts records by the SHA-256 hash of the ROR ID. It puts up to 40 records in each batch. For ROR v2.14, this gives 32,605 records in 816 batches.
 
 Each record in a batch has its names, place, types, language and related records (a maximum of 8 for each relation).
 
 ## Step 2: run the language model
 
-Do a test on two batches first:
+Run two batches first.
 
 ```
 uv run python -m ror_set_point.training.synthetic.generate run --records dataset/data/ror_records --dir synthetic --limit 2 --workers 2 -v
 ```
 
-Then run all batches:
+Then run all batches.
 
 ```
 uv run python -m ror_set_point.training.synthetic.generate run --records dataset/data/ror_records --dir synthetic --workers 8 -v
 ```
 
-Each batch is one `codex exec` call. The call has no tools: no shell, no shell snapshots, no skills and no web search. The sandbox is read-only, and the session is not kept. The prompt holds all the information that the model needs. The output must agree with a JSON schema.
+The script makes one `codex exec` call for each batch. It disables the shell, shell snapshots, skills and web search. It uses a read-only sandbox and discards the session. The prompt supplies the data. The output must follow a JSON schema.
 
-For each record, the model writes 4 strings, one of each form:
+For each record, the model writes four required forms. It can add a fifth form when a second script or language is common.
 
 | Form | Content |
 |---|---|
@@ -60,14 +62,14 @@ For each record, the model writes 4 strings, one of each form:
 
 The model lists the related records that each string names, and gives a confidence (`high` or `low`). It gives `low` when it does not know an established local name and must translate.
 
-The script checks each result. A valid result has these properties:
+The script checks each result against these requirements.
 
-- each record of the batch occurs one time;
-- each record has 4 or 5 strings, with the forms `full`, `unit`, `short` and `mixed`;
-- no string is empty;
-- each string names only related records of its own record.
+- Include every record in the batch once.
+- Give each record 4 or 5 strings, including `full`, `unit`, `short` and `mixed`.
+- Give each string nonempty text.
+- Use only the related records on the source card for additional labels.
 
-A batch with a valid result is not run again. Thus, if a run stops, run the same command again to continue. A failed call is tried again 3 times.
+By default, the script makes up to 3 attempts per batch. If the run stops, repeat the command. The script skips batches with saved results.
 
 With 8 calls at a time and about 2 minutes for each call, the 816 batches take about 3.5 hours.
 
@@ -77,7 +79,7 @@ With 8 calls at a time and about 2 minutes for each call, the 816 batches take a
 uv run python -m ror_set_point.training.synthetic.generate collect --records dataset/data/ror_records --dir synthetic -v
 ```
 
-The step writes `synthetic/synthetic.jsonl` in the format of `synthetic_non_latin`: `id`, `text`, `ror_ids`, `ror_id` (the source record), `form`, `confidence` and `language`. The labels (`ror_ids`) are the source record, then each related record that the model says the string names. A named parent organization is labeled, as the annotation guidelines tell.
+The script writes `synthetic/synthetic.jsonl`. Each row contains `id`, `text`, `ror_ids`, `ror_id` (the source record), `form`, `confidence` and `language`. The source record comes first in `ror_ids`. The related records follow. The guidelines include a parent organization if the string names it.
 
 | Count | Value |
 |---|---:|
@@ -101,26 +103,24 @@ uv run python -m ror_set_point.training.synthetic.check sample --dir synthetic -
 
 The step takes 60 strings from each script group (240 in all). It writes `synthetic/check/items_<group>.json` for the judges. The judges see the string, the record (names, place, types, status and related records) and the names of the labeled records. They do not see the form, the confidence or the batch.
 
-Give each file to a judge of a different model family than the generator, or to a person, with the annotation guidelines v1.2. The judge writes `synthetic/check/verdicts_<group>.jsonl`, one row for each item:
+Give each file and the annotation guidelines v1.2 to a person or a model from a different family. Ask the judge to write one row per item in `synthetic/check/verdicts_<group>.jsonl`.
 
 | Field | Values | Meaning |
 |---|---|---|
 | `id` | the item id | |
-| `org` | `right`, `wrong`, `unsure` | `wrong`: the string names another organization, or a reader in that country would not take it for this one |
-| `form` | `natural`, `unnatural` | `unnatural`: no researcher there would write it, for example a word-for-word translation of an English name that has an established local name |
-| `labels` | `right`, `missing`, `extra`, `both` | `missing`: the string names a ROR organization that has no label. `extra`: a label that the string does not name, or that the guidelines do not allow |
+| `org` | `right`, `wrong`, `unsure` | Use `wrong` if the string names another organization or a local reader would not recognize this one |
+| `form` | `natural`, `unnatural` | Use `unnatural` for wording a local researcher would avoid. An example is a literal translation of an established local name |
+| `labels` | `right`, `missing`, `extra`, `both` | Use `missing` for a named organization without a label. Use `extra` for a label the text or guidelines do not support |
 | `note` | text | |
 
-Then score the verdicts:
+Score the verdicts.
 
 ```
 uv run python -m ror_set_point.training.synthetic.check score --dir synthetic --synthetic synthetic/synthetic.jsonl \
     --records dataset/data/ror_records
 ```
 
-The step prints each rate (`wrong organization`, `unsure organization`, `unnatural form` and `wrong labels`) for each group with a Wilson 95% interval, and weighted by the share of strings in each group with a stratified Jeffreys 95% interval (so groups with zero observed errors still contribute upper-bound uncertainty). Use the strings only when the weighted rate of wrong organization is 10% or less.
-
-The check of the released strings gave these results:
+The script reports wrong organizations, uncertain organizations, unnatural forms and wrong labels. Each group has a Wilson 95% interval. The summary weights each group by its share of strings and uses a stratified Jeffreys 95% interval. This interval allows for errors even in groups with no observed errors. Use the strings only if the weighted rate of wrong organizations is at most 10%.
 
 | Group | Strings | Wrong organization | Unnatural form | Wrong labels |
 |---|---:|---:|---:|---:|
@@ -146,8 +146,8 @@ uv run python -m ror_set_point.training.synthetic.fix_labels --synthetic synthet
 
 The output has the same rows in the same order. This file is the `synthetic_non_latin` config, and phases 3 and 4 read it.
 
-Rule 2 is not always correct. A read of 40 healthcare strings with extra labels found 36 correct drops and 3 correct keeps. In 1 string, the rule dropped a parent agency that the string names inside the name of a research institute.
+A check of 40 healthcare strings found 36 correct removals and 3 correct decisions to keep labels. In one case, rule 2 removed a parent agency that the string named as part of a research institute.
 
-## Ids
+## IDs
 
-`generate collect` gives each string the id `<batch>:<record key>:<n>`, as in the dataset. `check sample` uses this id to find the record of the string. Phases 3 and 4 identify a synthetic string by its line number, so the order of the rows must not change.
+`generate collect` gives each string the ID `<batch>:<record key>:<n>`. The command `check sample` uses this ID to find the source record. Keep the rows in their original order. Phases 3 and 4 identify each synthetic string by its line number.

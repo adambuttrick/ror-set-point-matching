@@ -77,15 +77,30 @@ class Retriever:
     def search(self, texts, k, positives=None, chunk=1024):
         """Yield (ids, scores, positive scores) for each text: the top k records by dot product. positives: one
         list of ROR ids for each text, or None."""
+        yield from self._search(texts, k, chunk, positives, ids_only=False)
+
+    def search_ids(self, texts, k, chunk=1024):
+        """Yield the same ordered IDs as search, without copying scores to the CPU or rounding them."""
+        yield from self._search(texts, k, chunk, None, ids_only=True)
+
+    def _search(self, texts, k, chunk, positives, ids_only):
+        if not len(texts):
+            return
         q = encode(self.model, texts, "query", self.query_length, self.batch_size)
         for s in range(0, len(texts), chunk):
             S = q[s:s + chunk] @ self.vectors.T
+            # Keep the same dtype and k for both paths: a tie at the cut can change the candidate set.
             v, i = S.float().topk(k, dim=1)
-            for n, (vv, ii) in enumerate(zip(v.cpu().tolist(), i.cpu().tolist())):
+            scores = None if ids_only else v.cpu().tolist()
+            for n, ii in enumerate(i.cpu().tolist()):
+                ids = [self.ids[x] for x in ii]
+                if ids_only:
+                    yield ids
+                    continue
                 pos = None
                 if positives is not None:
                     pos = [round(float(S[n, self.index[x]]), 4) for x in positives[s + n] if x in self.index]
-                yield [self.ids[x] for x in ii], [round(x, 4) for x in vv], pos
+                yield ids, [round(x, 4) for x in scores[n]], pos
 
 
 def main():

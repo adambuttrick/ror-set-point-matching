@@ -9,14 +9,18 @@
 #   -v hf://adambuttrick/ror-set-point-set-model-mmbert-base-mask:/set_model
 #
 #   RUN     the folder for the outputs (default /bucket/runs/verify). A run that stops continues there
-#   SPLITS  the splits (default: the four test splits). The published files have answers for the four test splits
-#           and for affiliations/validation and affiliations_unseen_institutions/validation. They have candidates
-#           for the test splits only
+#   SPLITS  defaults to the three tests excluded by the full-mode training run.
+#           Use institution_eval for the separate strict institution holdout.
 source "$(dirname "$0")/lib.sh"
 here=$(dirname "$0")
 
 RUN=${RUN:-/bucket/runs/verify}
-SPLITS=${SPLITS:-affiliations/test affiliations_unseen_institutions/test datacite/test openalex_sample/test}
+SPLITS=${SPLITS:-affiliations/test datacite/test openalex_sample/test}
+for split in $SPLITS; do
+    case "$split" in
+        affiliations_unseen_institutions/*) die "use institution_eval with the strict model for unseen institutions" ;;
+    esac
+done
 PUBLISHED=${PUBLISHED:-/set_model/evaluation}
 [ "$ROR_VERSION" = v2.14 ] || die "the published results use ROR v2.14"
 need "$PUBLISHED"
@@ -34,9 +38,7 @@ mkdir -p "$RUN"
 summary=$RUN/summary.md
 : > "$summary.tmp"
 for split in $SPLITS; do
-    # The names of the published files: affiliations_unseen_institutions/test is unseen_test.
     name=${split//\//_}
-    name=${name/affiliations_unseen_institutions/unseen}
     gold=/dataset/data/$split.jsonl
     log "== $split"
     INPUT=$gold OUT=$RUN/$name.candidates.jsonl MODE=candidates bash "$here/match.sh"

@@ -10,6 +10,14 @@ This document tells how to evaluate a matcher on the labeled splits of the datas
 | `stats.py` | The exact McNemar test, the minimum detectable effect and bootstrap intervals |
 | `groups.py` | Record groups of the held-out institutions, for `score.py --record-group` and `recall.py --record-group` |
 
+## Fast matcher
+
+Use the [four-test comparison](institution-suite.md) for the fast matcher. It compares the strict full model, the first fast reviewer and the reviewer trained on difficult examples. All three use the same strict retriever. They exclude the same strings and positive institutions.
+
+We chose the last reviewer because it made fewer incorrect assignments than the first reviewer. It also missed more correct links. For the complete breakdown, download the [CSV](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/resolve/main/evaluation/results.csv).
+
+The [validation job](jobs.md#check-the-fast-matcher) checks counts and measures speed. It uses no test strings. The [final evaluation](institution-suite.md#reproduction) requires an explicit option. It writes aggregate scores only.
+
 ## Measures
 
 | Measure | Definition |
@@ -23,7 +31,7 @@ This document tells how to evaluate a matcher on the labeled splits of the datas
 
 All measures are strict over ROR IDs. The scripts resolve gold labels in the records folder: a withdrawn record goes to its successor, and a label with no successor is dropped.
 
-Exact match is the main measure. The works of an institution come from the answers for all its strings. Thus a wrong or missing record in an answer is an error.
+Exact match counts a string as correct only when the matcher finds the complete set. Use precision to measure incorrect assignments. Use recall to measure missed links.
 
 ## Evaluation splits
 
@@ -39,12 +47,12 @@ Exact match is the main measure. The works of an institution come from the answe
 
 ## Rules
 
-- Do not train on a validation or test split. Exclude all validation and test splits from training via `--exclude-texts` in the build steps.
-- Make all choices (retriever, set model, mention mask, teacher, calibration) on the validation splits only. Score the test splits one time, at the end.
+- Exclude each protocol's validation and test strings from training. The build steps exclude validation strings via `--eval` and test strings via `--exclude-texts`. See [which splits each model can score](#use-of-the-test-splits).
+- Use validation for model and threshold choices. Reserve the tests for the final evaluation. Report any repeated evaluations. We compared several fixed models on the unseen test during development. Treat those scores as repeat measurements.
 - When scoring against older models or runs that did not strip a test split at build time, pass `--exclude-equal-to` with all training files. `score.py` applies that exclusion to `--record-group`, `--paired` and `--bootstrap`.
 - The per-source configs hold the same strings as `affiliations`. Do not combine them with `affiliations`.
 - `affiliations_unseen_institutions` uses the same strings as `affiliations` train and `openalex_sample` train. A model that trained on those two splits saw the held-out institutions. For such a model, do not use `affiliations_unseen_institutions`.
-- On `affiliations_unseen_institutions`, every `known` link comes from a multi-organization string (because non-NIL strings only enter the split by naming a held-out record), whereas `new` and held-out links include single-organization strings. Do not treat `R known` vs `R new` on this split as an equal comparison; use `--record-group held_out.txt` (both micro and macro recall) or stratify by string cardinality in `errors.py`.
+- On `affiliations_unseen_institutions`, every nonempty label set contains a held-out record. A `known` link can occur only in a string with several records. A `new` link can also occur alone. Compare micro and macro recall with `--record-group held_out.txt`. For validation, use `errors.py` to group strings by the number of records.
 
 ## Score answer files
 
@@ -60,11 +68,11 @@ uv run python -m ror_set_point.evaluation.score --gold $U/test.jsonl --records d
 | Option | Effect |
 |---|---|
 | `--system NAME FILE` | One system. Give the option once for each system. Missing or extra ids are reported as warnings |
-| `--train FILE ...` | Adds the columns for known and new records (resolves withdrawn ids; reads `{ror_ids}`, `{judgments}` with `p >= 0.5`, retriever `{pos_all}`/`{pos}` and set-model `{c, y}` with `y >= 0.5`). For held-out models, pass `$U/train.jsonl` or the post-exclusion build files (`retriever_data/train.jsonl.gz` or `set_data/stage1.jsonl.gz` `set_data/stage2.jsonl.gz`), not the raw unfiltered teacher/synthetic files |
+| `--train FILE ...` | Adds columns for known and new records. The script resolves withdrawn IDs. It accepts `ror_ids`, `judgments` with `p >= 0.5`, retriever `pos_all` or `pos`, and set model `c, y` with `y >= 0.5`. For the strict split, use `$U/train.jsonl` or the filtered training files. These are `retriever_data/train.jsonl.gz` or both `set_data/stage1.jsonl.gz` and `set_data/stage2.jsonl.gz` |
 | `--exclude-equal-to FILE ...` | Adds a block without the strings equal to a string of these files (fields `text`, `s` or `q`), and applies the exclusion to `--record-group`, `--paired` and `--bootstrap` |
 | `--drop-unresolved-gold` | Drops gold rows that have a label with no active or inactive successor, instead of dropping only the label |
 | `--group-field FIELD` | Adds a block for each value of the field, for example `source` in `affiliations` |
-| `--paired` | Compares each pair of systems with the exact McNemar test. It gives the strings that only A or only B gets right, the discordance psi, the minimum detectable effect (MDE; alpha 0.05, power 0.8) and the p-value |
+| `--paired` | Compares each pair of systems with the exact McNemar test. It gives the strings that only A or only B gets right, the discordance psi, the minimum detectable effect (MDE with alpha 0.05 and power 0.8) and the p-value |
 | `--bootstrap N` | 95% percentile intervals for exact match, precision and recall: both string-level and institution-cluster (connected components of shared gold records), plus paired cluster intervals for B - A when `--paired` is set |
 | `--watch ROR_ID` | Gives the recall of one record apart |
 | `--record-group NAME FILE` | Adds a table with micro recall, macro recall across records, and exact match for the records in the group |
@@ -89,32 +97,26 @@ uv run python -m ror_set_point.evaluation.errors --gold $U/validation.jsonl --re
     --system "set model" set_model/predictions/unseen_validation.jsonl set_data/eval.jsonl.gz --set unseen_validation
 ```
 
-Each gold link gets these classes:
-
-- the string names one record, or several;
-- the string is Latin or non-Latin;
-- the record is known or new;
-- the ROR type of the record;
-- how the string names the record: a name, an acronym only, or neither.
+The script groups gold links by the number of records, script, training status and ROR type. It also checks whether the string contains a name, only an acronym or neither.
 
 A third file after the answers of a system gives its candidates. The misses of that system then split into "not a candidate" and "a candidate below the threshold".
 
-Each wrong named link goes into one of these classes: on a string that names no record, on a parent or child of a gold record, on another related record, or on an unrelated record.
+For an incorrect link, the script first checks whether the string has any gold records. If it does, the script checks for a parent, child or other relationship. It counts unrelated links separately.
 
 Use the error classes on validation splits only.
 
 ## Results
 
-The tables give exact match, precision and recall in percent. The answers of ror-set-point on the test splits come from `match run`, on one NVIDIA H200. The model repositories hold these answers (see [Reproduce the results](#reproduce-the-results)).
+These results cover the original full matcher. See [Fast matcher](#fast-matcher) for the comparison under the strict split.
 
-The systems are:
+The tables give exact match, precision and recall in percent. The answers of ror-set-point on the test splits come from `match run`, on one NVIDIA H200. The model repositories hold these answers (see [Reproduce the results](#reproduce-the-results)).
 
 | System | What it is |
 |---|---|
 | v3.0.0, local | openalex-affiliation-matcher v3.0.0 with the parts anyone can run: lexical and dense candidates, the pair scorer and the chooser. It trained on some strings and institutions of `affiliations_unseen_institutions` |
 | Baseline, unseen split | The design of v3.0.0, retrained on the train split of `affiliations_unseen_institutions` ([ror-set-point-pair-scorer-baseline](https://huggingface.co/adambuttrick/ror-set-point-pair-scorer-baseline)). Its pair scorer starts from the pair scorer of v3.0.0 and also trains on teacher pairs |
 | Baseline, all | The same design, retrained on `affiliations` train and `openalex_sample` train (all institutions) |
-| ror-set-point | The released retriever and set model. They learn from the StartLux judgments ([phase 1](training-1-data.md#step-4-ask-the-teacher)) and train on all labeled institutions (`affiliations` train and `openalex_sample` train), with all validation and test strings excluded. Stage 1 uses the mention mask ([phase 4](training-4-set-model.md#the-mention-mask)) |
+| ror-set-point | The released retriever and set model. They learn from the StartLux judgments ([phase 1](training-1-data.md#step-4-ask-the-teacher)) and train on `affiliations` train and `openalex_sample` train after the full-mode exclusions below. Stage 1 uses the mention mask ([phase 4](training-4-set-model.md#the-mention-mask)) |
 | ror-set-point, unseen split | A held-out run trained by the same procedure without the 1,255 held-out institutions of `affiliations_unseen_institutions` (`--held-out` and `--strict`). No training row has a held-out institution as a positive |
 
 The repository of the baseline holds the answers of v3.0.0 and of "Baseline, all" (`comparison/`).
@@ -151,7 +153,7 @@ The repository of the baseline holds the answers of v3.0.0 and of "Baseline, all
 |  |  | Baseline | 92.0 | 96.3 | 95.0 |
 |  |  | ror-set-point | 95.4 | 97.0 | 97.9 |
 
-Paired exact match against the baseline: the strings where only the baseline is right, the strings where only ror-set-point is right, the exact McNemar p-value, and the 95% institution-cluster bootstrap interval for the exact match difference (in percentage points):
+Each row compares the two systems on the same strings. The middle columns count strings where only one system gave the exact answer. The last column gives the 95% bootstrap interval for the difference in percentage points. Each resample keeps strings that share gold institutions together.
 
 | Split | Only baseline is right | Only ror-set-point is right | Exact McNemar p | Cluster diff (95% CI) |
 |---|---:|---:|---:|---|
@@ -162,7 +164,7 @@ Paired exact match against the baseline: the strings where only the baseline is 
 
 The McNemar p-values assume independent strings. The institution-cluster intervals resample connected components of shared gold records (1,500 clusters on `affiliations`, 801 on `affiliations_unseen_institutions`, 2,454 on `datacite` and 14,386 on `openalex_sample`). `affiliations_unseen_institutions` (`G_eff = 47.9`, largest cluster 12.9%) and `openalex_sample` (`G_eff = 8.1`, largest cluster 35.2%) have skewed cluster sizes. Neither interval shows the variation from another order of the candidates or from another training seed (see [Notes](#notes)).
 
-On `affiliations` test, the 95% bootstrap intervals (2,000 resamples) are:
+We used 2,000 resamples to estimate 95% intervals on the `affiliations` test.
 
 | System | Resample unit | Exact match | Precision | Recall |
 |---|---|---|---|---|
@@ -173,7 +175,7 @@ On `affiliations` test, the 95% bootstrap intervals (2,000 resamples) are:
 
 ### New institutions
 
-The validation and test splits of `affiliations_unseen_institutions` name 1,255 held-out institutions that no string of its train split names. `ror_set_point.evaluation.groups` writes the list, and `score.py --record-group` scores it. The table gives the micro recall, macro recall across records, and exact match of the strings that name one of these institutions:
+The validation and test splits name 1,255 institutions absent from the training labels. `ror_set_point.evaluation.groups` writes the list. Use `score.py --record-group` to measure recall across links and across institutions. Exact match here counts only strings that name a held-out institution.
 
 | Split | Links | Strings | System | Micro recall | Macro recall | Exact match |
 |---|---:|---:|---|---:|---:|---:|
@@ -188,11 +190,18 @@ The validation split holds the 272 strings that name CNRS. Recall of their links
 
 ### Use of the test splits
 
-For the released models and the held-out run above, all validation and test splits were passed to `--exclude-texts` in the build steps and kept out of `--eval`. Every modeling and calibration choice came from the validation splits, and each test split was scored one time after training finished.
+The repository uses two distinct protocols in [the training job](../jobs/train.sh). The unseen-institutions split moves rows out of the ordinary training pool. A checkpoint trained on that pool cannot give an unseen-institutions result.
+
+| Mode | Human training sources | Validation exclusions | Test exclusions |
+|---|---|---|---|
+| `full` | Affiliations and OpenAlex training | Affiliations | Affiliations, DataCite, OpenAlex |
+| `unseen` | Unseen-institutions training | Affiliations and unseen institutions | All four, including unseen institutions |
+
+The full-mode human training file contains 1,947 of the 1,957 unseen test strings with their labels. The other ten match strings in the three ordinary tests after normalization, so the full training build excluded them. The [fast matcher](training-5-fast.md) uses only the strict protocol. The audit found no matching evaluation strings and no held-out positives. All 1,255 held-out records remain available as candidates.
 
 ### Notes
 
-- No test string is equal, after normalization, to a training string of the released models or of the held-out run. The build steps remove all such strings (126 teacher strings, 217 labeled strings and 8 synthetic strings for the released models).
+- Within each protocol, no eligible test string is equal to a training string after normalization. The full-mode build removed 126 teacher strings, 217 labeled strings and 8 synthetic strings that matched evaluation strings.
 - Of the 3,000 `datacite` strings, 2,139 (71%) are equal, after normalization, to a name, acronym, alias or label of their only gold record. On these strings, exact match is 95.7 for ror-set-point and 94.2 for the baseline. On the other 861 strings, exact match is 90.1 for ror-set-point and 85.9 for the baseline.
 - v3.0.0 and the baseline used the whole OpenAlex non-Latin file, with its test rows, for some design choices. Their scores on the non-Latin rows of `affiliations` test can be high for that reason.
 - The answers depend a little on the candidate lists. A search in another numeric precision, or another random order of the candidates, changes some answers. On the two validation splits, another order of the same candidates changed the answers of 2 to 6% of the strings. Over 8 orders, exact match changed by up to 0.8 points. Differences of this size between two systems are not meaningful.
@@ -200,7 +209,7 @@ For the released models and the held-out run above, all validation and test spli
 
 ### Validation splits
 
-The answers on the validation splits come from the training run of each model.
+The validation scores below come from the original training runs. They use padded batches. The [fast model comparison](institution-replay.md#unseen-validation) uses packed batches for both models. This can change scores near a cutoff.
 
 | Split | Strings | System | Exact match | Precision | Recall |
 |---|---:|---|---:|---:|---:|
@@ -220,7 +229,7 @@ The `affiliations_unseen_institutions` validation split holds 272 links to CNRS.
 
 ### Where ror-set-point errs
 
-On the `affiliations_unseen_institutions` validation split without the CNRS strings (1,642 strings, 2,306 links), for `ror-set-point, unseen split`:
+This table covers the earlier strict full model on unseen validation. After we excluded CNRS strings, 1,642 strings and 2,306 links remained.
 
 | Gold links | Links | Recall | Misses |
 |---|---:|---:|---:|
@@ -231,11 +240,11 @@ On the `affiliations_unseen_institutions` validation split without the CNRS stri
 | In strings that name several records | 1,522 | 83.5 | 251 |
 | In non-Latin strings | 362 | 82.0 | 65 |
 
-Of the 297 links that the held-out run misses, 38 are not among the candidates. The set model scores the other 259 below the threshold. Thus most errors come from the set model, not from the retriever.
+Of the 297 links that the held-out run misses, 38 are not among the candidates. The set model scores the other 259 below the threshold. The set model accounts for most of these errors.
 
 ## Reproduce the results
 
-The model repositories contain their answers in `evaluation/predictions/<set>.jsonl`. The released set model holds four sets:
+The original full model repository contains four answer files in `evaluation/predictions/<set>.jsonl`.
 
 | Name | Split |
 |---|---|
@@ -246,7 +255,7 @@ The model repositories contain their answers in `evaluation/predictions/<set>.js
 
 The repository of the baseline holds the answers of "Baseline, all" on `affiliations_test`, `datacite_test` and `openalex_sample_test` (`comparison/all_institutions/<set>.jsonl`), and of "Baseline, unseen split" in `evaluation/predictions/`. Its rows have OpenAlex institution IDs (`{id, ids}`). `score.py` changes them to ROR IDs with the records folder.
 
-The answers of the released set model on the test splits come from this command:
+Run the original full model on the Affiliations test split with this command.
 
 ```
 uv run python -m ror_set_point.inference.match run --input dataset/data/affiliations/test.jsonl \
@@ -257,7 +266,7 @@ uv run python -m ror_set_point.inference.match run --input dataset/data/affiliat
 
 The repository of the released set model also holds these candidates (`evaluation/candidates/<set>.jsonl.gz`). Give them to `match answer` to answer the same lists again. On other hardware, a small number of answers can change.
 
-Download the answers, then score them:
+To compare the published answers, download both files and score them together.
 
 ```
 hf download adambuttrick/ror-set-point-set-model-mmbert-base-mask --include "evaluation/predictions/*" \
@@ -270,4 +279,4 @@ uv run python -m ror_set_point.evaluation.score --gold dataset/data/affiliations
     --system "set model" set_model_released/evaluation/predictions/affiliations_test.jsonl --paired --bootstrap 2000
 ```
 
-The result is the `affiliations` row above. The baseline has 86.1 / 96.1 / 88.1, and the set model has 92.8 / 96.3 / 95.0. The paired test gives 44 against 174 (MDE 2.2 points; 95% institution-cluster bootstrap difference +5.2 to +8.2 points).
+The result is the `affiliations` row above. The baseline has 86.1 / 96.1 / 88.1, and the set model has 92.8 / 96.3 / 95.0. The paired test gives 44 against 174 (MDE 2.2 points, 95% interval from the institution bootstrap +5.2 to +8.2 points).

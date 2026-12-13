@@ -12,36 +12,67 @@ This document tells how to run the pipeline on [Hugging Face Jobs](https://huggi
 | `verify.sh` | Steps 1 to 4 on the test splits, compared with the published results | GPU |
 | `relabel.sh` | Asks the teacher model about the pairs of one shard ([The teacher](#the-teacher)) | GPU |
 | `train.sh` | Runs pytest, trains the retriever and set model (`MODE=smoke`, `unseen` or `full`), and scores validation | GPU |
+| `strict_accelerated.sh` | [Train the fast matcher](training-5-fast.md) or merge the results from five folds | GPU for training, CPU for merge |
+| `institution_crossfit.sh` | [Find difficult training examples](institution-mining.md) | One GPU per fold |
+| `institution_eval.sh` | Check validation and measure speed. With `FINAL_EVAL=1`, run the [four tests](institution-suite.md) | One GPU |
 | `submit.sh` | Starts a step as a job. It runs on your computer | |
 
 `lib.sh` holds the parts that the steps share. `fetch.py` downloads the inputs and checks them, `shards.py` runs match on several GPUs, and `check.py` compares outputs with the published files.
 
 ## What you need
 
-- The `hf` command line, logged in (`hf auth login`), with an account that can run Jobs. The scripts were checked with `hf` 2.2.0.
-- `HF_TOKEN` in the environment. The models and the dataset are private, so `submit.sh` gives the token to each job as a secret.
-- A bucket for the outputs. `submit.sh` uses `adambuttrick/ror-set-point-matching-jobs`, or the bucket in `BUCKET`:
+- The `hf` command line, logged in (`hf auth login`), with an account that can run Jobs. Use a recent `hf` CLI with support for Jobs and buckets. The project environment pins an older version for the models.
+- `HF_TOKEN` in the environment. The model and dataset are public. The job needs access to your output bucket. The script passes the token as a secret.
+- A bucket for the outputs. Set `BUCKET` to your bucket name. The default is `adambuttrick/ror-set-point-matching-jobs`.
 
   ```
   hf buckets create <your user>/ror-set-point-matching-jobs --private
   export BUCKET=<your user>/ror-set-point-matching-jobs
   ```
 
+## Run the fast matcher
+
+Set `BUCKET` to a bucket you can write to. Run the commands from the project folder. To charge jobs to an organization, put `--namespace` and its name after the step name. We used `--namespace cometadata`.
+
+```sh
+hf cp strings.jsonl "hf://buckets/$BUCKET/inputs/strings.jsonl"
+jobs/submit.sh match --flavor h200 --timeout 1h --detach \
+    -v hf://models/adambuttrick/ror-set-point-matching-fast:/fast \
+    -e FAST=/fast -e WORKERS=21 -e INPUT=/bucket/inputs/strings.jsonl \
+    -e OUT=/bucket/runs/fast/answers.jsonl
+```
+
+Use `FAST` with `MODE=run`. The job reads the registry from `/dataset/data/ror_records`. It builds the fast index in memory. It skips steps 1 and 2. To score a labeled validation file, use `pipeline` with the same options and add `-e GOLD=<path>`.
+
+Use a new `OUT` path for each input or model. To continue an interrupted job, use the original settings and output path.
+
+## Check the fast matcher
+
+```sh
+jobs/submit.sh institution_eval --flavor h200 --timeout 25m --detach \
+    -v hf://models/adambuttrick/ror-set-point-matching-fast:/fast \
+    -e RUN=/bucket/runs/fast-check
+```
+
+The job checks the published weights and audit. It scores all 1,914 unseen validation strings with the strict full model and both reviewers. The counts must match the saved training report. It then times three runs on 20,000 distinct training strings. Read `validation.json` and `report.json` in the output folder. This command does not run the test splits.
+
+See [phase 5](training-5-fast.md) to repeat training. Use the [test procedure](institution-suite.md#reproduction) only for a final evaluation.
+
 ## How a job is made
 
-`jobs/submit.sh STEP [options of hf jobs run]` copies the code into a new folder. Then it starts `bash /code/jobs/STEP.sh` in a job with these volumes:
+`jobs/submit.sh STEP [options of hf jobs run]` copies the code into a new folder. It starts `bash /code/jobs/STEP.sh` in a job with three volumes.
 
 | Path in the job | Content | Access |
 |---|---|---|
-| `/code` | `src`, `jobs`, `pyproject.toml`, `uv.lock`, `README.md` and `.python-version`. `hf jobs run` uploads them to the bucket `<your user>/jobs-artifacts` | Read |
+| `/code` | `src`, `jobs`, `tests`, `pyproject.toml`, `uv.lock`, `README.md` and `.python-version`. `hf jobs run` uploads them to the bucket `<your user>/jobs-artifacts` | Read |
 | `/bucket` | The bucket for the outputs | Read and write |
 | `/dataset` | The dataset `adambuttrick/ror-set-point-matching-train-validation-test` | Read |
 
 The image is `ghcr.io/astral-sh/uv:0.12.1-python3.12-trixie` (`IMAGE` changes it). Each job has its own copy of the code. Thus a change to the code does not change a job that has started.
 
-The steps on a CPU run the code with the Python of the image, because they need only the standard library. The steps on a GPU first make the project's environment with `uv sync --locked --extra gpu`. This takes 40 to 60 seconds. They stop when flash-attn does not import, because the set model would then run 5.6 times slower.
+The original data and scoring steps use the Python in the image. The merge step uses the project environment on a CPU. The steps on a GPU first make the project's environment with `uv sync --locked --extra gpu`. This takes 40 to 60 seconds. They stop when flash-attn does not import, because the set model would then run 5.6 times slower.
 
-The options of the steps are environment variables (`-e NAME=value`). These options are the same in all steps:
+Set the options with environment variables (`-e NAME=value`). All steps share these settings.
 
 | Variable | Default | Content |
 |---|---|---|
@@ -53,7 +84,7 @@ The options of the steps are environment variables (`-e NAME=value`). These opti
 | `SET_MODEL` | `adambuttrick/ror-set-point-set-model-mmbert-base-mask` | A set-model folder or Hub repository |
 | `VECTORS` | `/bucket/index/<name of RECORDS>/<name of RETRIEVER>.pt` | The index |
 
-After the steps, the bucket holds these files:
+Each step writes its output to the bucket.
 
 ```
 downloads/v2.14-2026-10-06-ror-data.zip
@@ -64,6 +95,8 @@ runs/<name>/                                    answers, candidates and scores
 ```
 
 ## Step 1: the records folder
+
+Steps 1 and 2 apply to the full matcher.
 
 ```
 jobs/submit.sh ror_data --flavor cpu-basic --timeout 30m
@@ -87,18 +120,18 @@ The step runs `python -m ror_set_point.inference.retriever --records ... --recor
 
 ## Step 3: match
 
-Put the file into the bucket, then match it:
+Upload the file to the bucket and start the matching job.
 
 ```
-hf buckets cp strings.jsonl hf://buckets/adambuttrick/ror-set-point-matching-jobs/inputs/strings.jsonl
+hf cp strings.jsonl hf://buckets/$BUCKET/inputs/strings.jsonl
 jobs/submit.sh match --flavor h200 --timeout 3h \
     -e INPUT=/bucket/inputs/strings.jsonl -e OUT=/bucket/runs/my-run/answers.jsonl
 ```
 
-Then download the answers:
+When the job finishes, download the answers.
 
 ```
-hf buckets cp hf://buckets/adambuttrick/ror-set-point-matching-jobs/runs/my-run/answers.jsonl answers.jsonl
+hf cp hf://buckets/$BUCKET/runs/my-run/answers.jsonl answers.jsonl
 ```
 
 The input can also be in a dataset repository. Mount it with `-v hf://datasets/<org>/<name>:/input`, and give `-e INPUT=/input/<file>`.
@@ -123,9 +156,9 @@ In a test, `pipeline.sh` matched the 40,000 strings of `openalex_sample` test, a
 
 ### Several GPUs
 
-On a flavor with several GPUs, for example `h200x8`, `match.sh` runs one match process on each GPU (`jobs/shards.py`):
+On a machine with several GPUs, `match.sh` uses `jobs/shards.py` to start one process per GPU.
 
-1. It checks the index once, so that the processes do not each encode the records.
+1. The full matcher checks its index once. The fast matcher builds an index on each GPU.
 2. It divides the input into parts of consecutive rows, one part for each GPU. A `.txt` input becomes JSON Lines rows with the line number as `id`, as match gives it.
 3. Process i runs on GPU i (`CUDA_VISIBLE_DEVICES`), with its part as `--input` and `OUT.parts/part-i.jsonl` as `--out`, with `--resume`.
 4. When all parts are complete, it joins them into `OUT` in the order of the input, and removes `OUT.parts`.
@@ -152,13 +185,13 @@ jobs/submit.sh pipeline --flavor h200 --timeout 3h --attempts 3 \
     -e INPUT=/bucket/inputs/strings.jsonl -e OUT=/bucket/runs/my-run/answers.jsonl
 ```
 
-`pipeline.sh` runs steps 1, 2 and 3, and step 4 when `GOLD` is given. A step whose output exists is skipped or continued. Thus the same command again, or another attempt, continues the job.
+The full pipeline runs steps 1, 2 and 3. The fast pipeline starts at step 3. Both run step 4 when you set `GOLD`. A step whose output exists is skipped or continued. Thus the same command again, or another attempt, continues the job.
 
 ## The teacher
 
 `relabel.sh` asks the teacher model the question of phase 1 about each (string, ROR record) pair of one shard ([phase 1, step 4](training-1-data.md#step-4-ask-the-teacher)). The teacher is StartLux-Decision v1.1 27B Instant, at revision `32e7d35`. The job serves it with vLLM 0.31.0 and `startlux-decide` (commit `a99977d`), in an environment of its own. Each job needs one H200.
 
-Score the calibration pairs in 8 jobs, and the teacher pairs in 24 jobs:
+Use 8 jobs for the calibration pairs and 24 jobs for the teacher pairs.
 
 ```
 SHARDS=8 jobs/submit.sh relabel --flavor h200 --timeout 2h --detach \
@@ -191,7 +224,7 @@ jobs/submit.sh verify --flavor h200 --timeout 1h -e RUN=/bucket/runs/verify-h200
     -v hf://adambuttrick/ror-set-point-set-model-mmbert-base-mask:/set_model
 ```
 
-`verify.sh` checks the code and the released models against the published results. It makes the records folder of v2.14 and compares it with the dataset, and it makes the index. Then, for each of the four test splits, it does these steps:
+`verify.sh` checks the original full-mode models on the three test splits that their training excluded. It builds the v2.14 records folder, compares it with the dataset and makes the index. For the strict split, use [the fast matcher check](#check-the-fast-matcher).
 
 1. `match candidates`. The candidate lists are compared with `evaluation/candidates/` of the set model's repository.
 2. `match run`. The answers are compared with `evaluation/predictions/` of that repository.
@@ -199,29 +232,31 @@ jobs/submit.sh verify --flavor h200 --timeout 1h -e RUN=/bucket/runs/verify-h200
 
 `RUN/summary.md` holds the results. Use the check after a change to the code, the image or the versions of the packages.
 
-On 1 × NVIDIA H200 (9 November 2026):
+### Earlier checks of the full matcher
+
+These measurements used an earlier set of weights on 9 November 2026. They describe differences between GPUs. See [evaluation](evaluation.md) for the current scores.
+
+The first run used one H200.
 
 | Test split | Strings | Same candidate list | Same answer | This run and published |
 |---|---:|---:|---:|---|
 | `affiliations` | 1,947 | 100% | 1,947 | 91.5 / 96.8 / 93.2 |
-| `affiliations_unseen_institutions` | 1,957 | 100% | 1,957 | 85.0 / 95.8 / 88.0 |
 | `datacite` | 3,000 | 100% | 3,000 | 93.3 / 98.1 / 94.5 |
 | `openalex_sample` | 40,000 | 100% | 40,000 | 90.8 / 96.3 / 93.2 |
 
 The values are exact match / precision / recall, in percent. The candidate lists are equal, in the same order, and the answers are equal.
 
-On 4 × NVIDIA L4, with one part of each split on each GPU, against the published answers:
+We then divided each split across four NVIDIA L4 GPUs and compared the results with the published answers.
 
 | Test split | Same candidate set | Same candidate list | Same answer | This run | Only this run right | Only published right |
 |---|---:|---:|---:|---|---:|---:|
 | `affiliations` | 78.2% | 3.3% | 1,931 | 91.5 / 96.8 / 93.4 | 7 | 7 |
-| `affiliations_unseen_institutions` | 78.6% | 3.5% | 1,915 | 84.8 / 95.6 / 87.7 | 13 | 18 |
 | `datacite` | 78.7% | 4.3% | 2,973 | 93.4 / 98.1 / 94.5 | 11 | 10 |
 | `openalex_sample` | 78.0% | 4.0% | 39,588 | 90.8 / 96.3 / 93.2 | 162 | 153 |
 
 No difference is significant (p ≥ 0.47). The candidate lists differ because the retriever's scores change a little with the GPU, and with the other strings of a batch. Two records with almost the same score can then change places in the top 32. The candidates are put in a random order that depends on the string and on the order of the list ([inference.md](inference.md#match-in-two-steps)). Thus a change of two places gives another order.
 
-On the `affiliations` test split, these pairs of runs gave the same candidates for this share of the strings:
+The next table shows how often the candidate sets and their order matched on the `affiliations` test.
 
 | Runs | Same candidate set | Same candidate list |
 |---|---:|---:|
@@ -232,7 +267,7 @@ On `openalex_sample` test, `verify.sh` on 1 × L4 gave the same answer as the H2
 
 ## Times and costs
 
-The times of the checks above, on 24 and 25 October and 9 November 2026. The cost is the running time at the price of the flavor (`hf jobs hardware`). A job also waits for a machine before it runs: about 10 seconds for `cpu-basic` and `h200`, and about 100 seconds for the L4 flavors.
+The times of the checks above, on 24 and 25 October and 9 November 2026. The cost is the running time at the price of the flavor (`hf jobs hardware`). Jobs waited about 10 seconds for `cpu-basic` and `h200`. The wait for L4 machines was about 100 seconds.
 
 | Job | Flavor | Running time | Cost |
 |---|---|---:|---:|
@@ -244,7 +279,7 @@ The times of the checks above, on 24 and 25 October and 9 November 2026. The cos
 | `verify` | `l4x1` | 1,121 s | $0.25 |
 | `pipeline`, 40,000 strings, in two jobs | `l4x1` | 296 s + 584 s | $0.20 |
 
-The parts of a job on a GPU:
+Setup time and scoring speed vary by GPU.
 
 | Part | `h200` | `l4x1` |
 |---|---:|---:|
@@ -264,7 +299,7 @@ The H200 is the fastest, and the cheapest for each string. A flavor with several
 | `hf jobs logs JOB_ID` | The log. `-f` follows it |
 | `hf jobs inspect JOB_ID` | The settings, the stage and the times |
 | `hf jobs cancel JOB_ID` | Stops the job |
-| `hf buckets list <bucket> -R` | The files in the bucket |
+| `hf buckets ls <bucket> -R` | The files in the bucket |
 
 `submit.sh` follows the log until the job ends, and `--detach` returns at once. The log that `hf jobs run` follows can miss the last lines of a job, and it shows only the first attempt. On a slow network, it can stop with an error while the job goes on. `hf jobs logs` gives the full log of the last attempt, and `hf jobs inspect` gives the stage.
 
@@ -272,5 +307,5 @@ The H200 is the fastest, and the cheapest for each string. A flavor with several
 
 - Zenodo can be slow. `fetch.py` tries each download 6 times. The zip stays in `DOWNLOADS`, so the next job does not download it again.
 - Two jobs can write to the same bucket at the same time, but not to the same `OUT`.
-- The copies of the code stay in the bucket `<your user>/jobs-artifacts`. Each one is about 0.7 MB. Remove them with `hf buckets remove`.
+- The copies of the code stay in the bucket `<your user>/jobs-artifacts`. Remove copies you no longer need.
 - `BUCKET`, `DATASET` and `IMAGE` in the environment of `submit.sh` change the bucket, the dataset and the image.

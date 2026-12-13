@@ -7,7 +7,7 @@ import torch
 from transformers import BertConfig, BertModel
 
 from ror_set_point.common.io import read_jsonl, write_jsonl
-from ror_set_point.inference.set_model import (Packer, SetModel, calibrate, packed_scores, ranges, scores,
+from ror_set_point.inference.set_model import (Packer, SetMatcher, SetModel, calibrate, packed_scores, ranges, scores,
                                                token_batches)
 from ror_set_point.training.set_model import build
 from ror_set_point.training.set_model.build import mask_mentions, mention_test
@@ -138,6 +138,26 @@ def test_packed_scores_are_the_padded_scores(batch_tokens):
 def test_calibrate_is_a_rounded_sigmoid():
     assert calibrate(0.0, 1.0, 0.0) == 0.5
     assert calibrate(2.0, 0.8, -0.1) == round(1 / (1 + 2.718281828459045 ** -1.5), 4)
+
+
+@pytest.mark.parametrize("a,b,t", [(1, 0, 0.5), (0.8189, -0.101, 0.5), (1, 0, 0.2689), (-1, 0, 0.6),
+                                  (0, 1, 0.5), (1, 0, 0), (1, 0, 1)])
+def test_packed_prediction_preserves_both_rounds_and_candidate_order(a, b, t):
+    class FixedModel(torch.nn.Module):
+        def forward_packed(self, ids, cand, cnt, cu_seqlens, max_seqlen):
+            # One token per record. Include the screening bound and values around the rounded p = 0.5 boundary.
+            z = torch.tensor([-12, -1, -0.99999, -0.00026, -0.00024, 0.12345, 0.12355, 11])
+            return z[ids[cand < len(cnt)] - (3 + ord("a") % 90)]
+
+    m = SetMatcher.__new__(SetMatcher)
+    m.device, m.packed, m.model = torch.device("cpu"), True, FixedModel()
+    m.packer = Packer(CharTokenizer(), {x: x for x in "abcdefgh"}, 5, 1, 64)
+    m.cfg = {"threshold": t, "calibration": {"a": a, "b": b}}
+    items = [("x", ["a"]), ("empty", []), ("longer", list("dhbfeagc")), ("y", list("hhb"))]
+    want = [[(x, p) for x, p in row if p >= t] for row in m.probabilities(items, batch_tokens=12)]
+    assert m.predict(items, batch_tokens=12) == want
+    assert m.predict([]) == []
+    assert m.predict([("empty", [])]) == [[]]
 
 
 def ror(i, name, acronyms=(), aliases=()):
