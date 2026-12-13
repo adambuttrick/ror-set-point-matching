@@ -40,11 +40,11 @@ Use `--fast` only with `run`. Omit `--retriever`, `--set-model` and `--record-ve
 
 | Option | Effect |
 |---|---|
-| `--fast-cache PATH` | Save or load the ~2.8 GB pre-projected record index so warm runs skip E5 record encoding (`--fast` only) |
-| `--quantize-index` | Store record token vectors and projected tokens in symmetric int8, reducing resident GPU memory to about 2.6 GiB (`--fast` only) |
+| `--fast-cache PATH` | Save or load the 2.76 GiB pre-projected record index (`1.56 GiB` with `--quantize-index`) so warm runs skip E5 record encoding (`--fast` only) |
+| `--quantize-index` | Store record token vectors and projected tokens in symmetric int8, reducing resident GPU memory to 2.70 GiB (`3.85 GiB` startup peak) with identical unseen-validation counts (`--fast` only) |
 | `--allow-new-records` | Allow a records folder whose decompressed hash differs from the fast model's registry, such as ROR v2.15 or later (`--fast` only) |
 | `--raw-fast-scores` | Emit unshifted reviewer sigmoids at the 0.4377 cutoff instead of the default `p >= 0.5` shift (`--fast` only) |
-| `--fp8` | Enable dynamic rowwise FP8 for encoder linear layers on Hopper SM90+ GPUs (full and fast modes) |
+| `--fp8` | Experimental dynamic rowwise FP8 for encoder linear layers on Hopper SM90+ GPUs (slower than default `bf16` on 768-wide `mmBERT-base` due to per-row activation quantization overhead) |
 | `--dedup-cache N` | Cache up to `N` distinct strings across chunks in a bounded LRU cache (default `200000`, `0` turns it off) |
 | `--batch-tokens N` | Token limit per packed batch on CUDA with `flash-attn` (default `65536`, supported in full and fast modes) |
 | `--batch-size N` | Strings per padded batch on CPU, MPS or non-ModernBERT encoders (default `32`, supported in full and fast modes) |
@@ -185,7 +185,7 @@ The times include lexical search, retrieval, scoring and JSON output in memory. 
 
 Those 20,000 stage-1 teacher strings are mostly Latin and single-institution, so most receive a 4-candidate shortlist. Workloads with higher multi-institution or non-Latin density route more strings to the 8-candidate shortlist, which lowers throughput relative to this slice. Speed also depends on string length, hardware and how often input strings repeat. Use the [validation job](jobs.md#check-the-fast-matcher) to repeat the measurement without running the tests.
 
-`FastMatcher` streams record projections in chunks during startup without keeping unprojected layer-8 states in memory. It uses about **3.9 GiB** of resident GPU memory and stays under **7 GiB** peak at `--batch-tokens 65536`. With `--quantize-index`, resident GPU memory drops to about **2.6 GiB**. The fast matcher therefore runs comfortably on 8 GB to 24 GB GPUs such as L4, A10G, T4 and RTX cards, as well as H200. Use `--fast-cache fast_index.safetensors` to write the ~2.8 GB pre-projected index to disk so warm runs skip E5 record encoding. On Hopper GPUs (SM90+), `--fp8` enables dynamic rowwise FP8 for encoder linear layers in both matchers. The memory figures below apply only to the full matcher.
+`FastMatcher` streams record projections in chunks during startup without keeping unprojected layer-8 states in memory. On an NVIDIA H200, it uses **3.91 GiB** of resident GPU memory (`5.05 GiB` cold startup peak, `5.18 GiB` peak at `--batch-tokens 65536`). With `--quantize-index`, resident GPU memory drops to **2.70 GiB** (`3.85 GiB` startup peak) while reproducing the exact unseen-validation counts (`1,564` exact, `2,876` TP, `97` FP). The fast matcher therefore runs comfortably on 8 GB to 24 GB GPUs such as L4 (verified on `l4x4`), A10G, T4 and RTX cards, as well as H200. Use `--fast-cache fast_index.safetensors` to write the 2.76 GiB pre-projected index (`1.56 GiB` quantized) to disk so warm runs load in `14.5 s` instead of `35.4 s`. On Hopper GPUs (SM90+), `--fp8` is available as an experimental flag, though default compiled `bf16` is faster on 768-wide `mmBERT-base` (`3,387` vs `2,654` strings per second on H200). The memory figures below apply only to the full matcher.
 
 ### Full matcher on CPU and GPU
 

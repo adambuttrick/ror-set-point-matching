@@ -210,7 +210,7 @@ Run the commands from the project folder. See [inference](docs/inference.md) for
 
 ### Fast matcher
 
-Put one affiliation per line in `strings.txt`. These commands use the dataset's ROR v2.14 records and the fast model. `FastMatcher` streams record projections in chunks during startup without keeping unprojected layer-8 states in memory. It uses about **3.9 GiB** of resident GPU memory and stays under **7 GiB** peak at `--batch-tokens 65536`, or about **2.6 GiB** resident with `--quantize-index`. It runs comfortably on 8 GB to 24 GB GPUs such as L4, A10G, T4 and RTX cards, as well as H200.
+Put one affiliation per line in `strings.txt`. These commands use the dataset's ROR v2.14 records and the fast model. `FastMatcher` streams record projections in chunks during startup without keeping unprojected layer-8 states in memory. On an NVIDIA H200, it uses **3.91 GiB** of resident GPU memory (`5.05 GiB` cold startup peak, `5.18 GiB` peak at `--batch-tokens 65536`), or **2.70 GiB** resident (`3.85 GiB` startup peak) with `--quantize-index` at zero validation accuracy loss. It runs comfortably on 8 GB to 24 GB GPUs such as L4, A10G, T4 and RTX cards, as well as H200.
 
 ```sh
 uv run hf download adambuttrick/ror-set-point-matching-train-validation-test --repo-type dataset \
@@ -222,7 +222,7 @@ uv run python -m ror_set_point.inference.match run --fast fast \
     --input strings.txt --out answers.jsonl --workers 21
 ```
 
-`--fast-cache fast_index.safetensors` saves the ~2.8 GB pre-projected record index so warm runs skip E5 record encoding. The loader hashes decompressed record bytes, so `records.jsonl.gz` from `jobs/ror_data.sh` matches `train.jsonl` automatically. Pass `--allow-new-records` to run against a newer ROR release such as v2.15 or later. You can also set `--batch-tokens`, `--batch-size`, `--dedup-cache` (default `200000` distinct strings across chunks, `0` turns it off) and `--fp8` on Hopper GPUs. See [inference](docs/inference.md#fast-matcher) for all options.
+`--fast-cache fast_index.safetensors` saves the 2.76 GiB pre-projected record index (`1.56 GiB` with `--quantize-index`) so warm runs skip E5 record encoding (`14.5 s` warm startup vs `35.4 s` cold on H200). The loader hashes decompressed record bytes, so `records.jsonl.gz` from `jobs/ror_data.sh` matches `train.jsonl` automatically. Pass `--allow-new-records` to run against a newer ROR release such as v2.15 or later. You can also set `--batch-tokens`, `--batch-size` and `--dedup-cache` (default `200000` distinct strings across chunks, `0` turns it off). See [inference](docs/inference.md#fast-matcher) for all options.
 
 For JSON Lines input, use `--input strings.jsonl` with fields `id` and `text`. By default, `p` applies a decision-preserving monotone Platt shift (`a = 1.0`, `b = 0.25055`) so accepted matches have `p >= 0.5` with the exact binary decisions of the 0.4377 reviewer cutoff. Pass `--raw-fast-scores` to emit unshifted reviewer sigmoids at the 0.4377 cutoff. Because the v1 bundle shifts the cutoff without re-fitting the slope, do not treat default v1 scores as out-of-fold calibrated probabilities.
 

@@ -42,9 +42,9 @@ jobs/submit.sh match --flavor h200 --timeout 1h --detach \
     -e OUT=/bucket/runs/fast/answers.jsonl
 ```
 
-Use `FAST` with `MODE=run`. During startup, `FastMatcher` streams record projections in chunks and uses about 3.9 GiB of resident GPU memory, with peak memory under 7 GiB at `--batch-tokens 65536` or about 2.6 GiB resident with `--quantize-index`. Fast jobs therefore run on 8 GB to 24 GB GPUs such as `l4x1` as well as `h200`.
+Use `FAST` with `MODE=run`. During startup, `FastMatcher` streams record projections in chunks and uses 3.91 GiB of resident GPU memory (`5.05 GiB` cold startup peak, `5.18 GiB` peak at `--batch-tokens 65536`), or 2.70 GiB resident (`3.85 GiB` startup peak) with `--quantize-index`. Fast jobs therefore run on 8 GB to 24 GB GPUs such as `l4x1` and `l4x4` as well as `h200`.
 
-Pass `--fast-cache /bucket/index/fast_index.safetensors` in `MATCH_ARGS` to save and reuse the ~2.8 GB pre-projected record index so warm runs skip E5 record encoding. On multi-GPU jobs, `jobs/match.sh` builds this fast index cache once before starting the per-GPU shards. Because the loader hashes decompressed record bytes, `records.jsonl.gz` from `ror_data.sh` works alongside `train.jsonl` automatically. To run the fast matcher against a newer ROR release such as v2.15 or later, point `RECORDS` at that folder and add `--allow-new-records` to `MATCH_ARGS`. You can also pass `--batch-tokens`, `--batch-size`, `--dedup-cache`, `--fp8` (on Hopper GPUs), `--quantize-index` or `--raw-fast-scores` in `MATCH_ARGS`. To score a labeled validation file, use `pipeline` with the same options and add `-e GOLD=<path>`.
+Pass `--fast-cache /bucket/index/fast_index.safetensors` in `MATCH_ARGS` (or `-e FAST_CACHE=/bucket/index/fast_index.safetensors`) to save and reuse the 2.76 GiB pre-projected record index so warm runs skip E5 record encoding (`14.5 s` warm load vs `35.4 s` cold on H200). On multi-GPU jobs, `jobs/match.sh` builds this fast index cache once before starting the per-GPU shards. Because the loader hashes decompressed record bytes, `records.jsonl.gz` from `ror_data.sh` works alongside `train.jsonl` automatically. To run the fast matcher against a newer ROR release such as v2.15 or later, point `RECORDS` at that folder and set `-e ALLOW_NEW_RECORDS=1` (or add `--allow-new-records` to `MATCH_ARGS`). You can also pass `--batch-tokens`, `--batch-size`, `--dedup-cache`, `--quantize-index` or `--raw-fast-scores` in `MATCH_ARGS`. To score a labeled validation file, use `pipeline` with the same options and add `-e GOLD=<path>`.
 
 Use a new `OUT` path for each input or model. To continue an interrupted job, use the original settings and output path.
 
@@ -148,7 +148,7 @@ The input can also be in a dataset repository. Mount it with `-v hf://datasets/<
 | `FAST_CACHE` | `$WORK/fast_index.safetensors` on multi-GPU fast runs | Optional path for the pre-projected fast index cache |
 | `ALLOW_NEW_RECORDS` | `0` | Set `1` to pass `--allow-new-records` when `RECORDS` uses a newer ROR release than the fast bundle |
 | `PARTITION` | `hash` | Multi-GPU routing mode for `jobs/shards.py` (`hash` or `contiguous`) |
-| `MATCH_ARGS` | | Other options of match, for example `--text-field affiliation --chunk-size 50000 --dedup-cache 200000` or `--fast-cache /bucket/index/fast_index.safetensors --fp8` |
+| `MATCH_ARGS` | | Other options of match, for example `--text-field affiliation --chunk-size 50000 --dedup-cache 200000` or `--fast-cache /bucket/index/fast_index.safetensors --quantize-index` |
 
 The step uses the vCPUs of the job's cgroup, not `nproc`. On an h200 job, `nproc` gives the 224 CPUs of the host.
 
