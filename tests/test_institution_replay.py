@@ -228,6 +228,25 @@ def test_calibrate_reviewer_records_fit_oof_provenance_and_warns_when_unreserved
     assert training["calibration"] == {"a": 1.1, "b": 0.1}
     assert training["calibration_oof_from_fit"] is False
 
+    # Empty or None calibration dict in fit.json also counts as unreserved, while a non-empty dict marks True with no warning.
+    (fit_dir / "fit.json").write_text(json.dumps({"reviewer": {"depth": 22, "calibration": {}}}))
+    out_empty = tmp_path / "run_cal_empty"
+    out_empty.mkdir()
+    (out_empty / "audit.json").write_text("{}")
+    monkeypatch.setenv("RUN", str(out_empty))
+    job.main(["--primary-only", "--calibrate-reviewer"])
+    assert "CALIBRATE_REVIEWER=1 requested" in capsys.readouterr().err
+    assert json.loads((out_empty / "training.json").read_text())["calibration_oof_from_fit"] is False
+
+    (fit_dir / "fit.json").write_text(json.dumps({"reviewer": {"depth": 22, "calibration": {"a": 1.05, "b": 0.02}}}))
+    out_true = tmp_path / "run_cal_true"
+    out_true.mkdir()
+    (out_true / "audit.json").write_text("{}")
+    monkeypatch.setenv("RUN", str(out_true))
+    job.main(["--primary-only", "--calibrate-reviewer"])
+    assert "CALIBRATE_REVIEWER=1 requested" not in capsys.readouterr().err
+    assert json.loads((out_true / "training.json").read_text())["calibration_oof_from_fit"] is True
+
 
 @pytest.mark.parametrize("key", ["FINAL_EVAL", "EVAL_TESTS"])
 def test_refuse_test_requests_before_accessing_inputs(job, monkeypatch, key):

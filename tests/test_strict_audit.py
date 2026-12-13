@@ -262,3 +262,96 @@ def test_audit_full_mode_checks_three_full_tests_and_namespaced_human(tmp_path, 
     assert report["strict"] is False and report["mode"] == "full" and report["held_out"] == 0
     assert len(report["test"]) == 3 and len(report["validation"]) == 1
     assert report["stage2"]["rows"] == 2
+
+
+def test_strict_accelerated_sh_step_audit_handles_flat_and_packaged_layouts(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    data = tmp_path / "data"
+    records_dir = tmp_path / "records"
+    records_dir.mkdir()
+    write_jsonl(str(records_dir / "records.jsonl.gz"), [
+        dict(ror_id="r1", status="active", text="Org 1"),
+        dict(ror_id="r2", status="active", text="Org 2"),
+    ])
+    (records_dir / "withdrawn.json").write_text("{}")
+    (records_dir / "openalex_to_ror.json").write_text("{}")
+
+    def save(name, *rows):
+        p = data / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_jsonl(str(p), rows)
+        return sha256(p)
+
+    labelled = [
+        save("affiliations/train.jsonl", dict(id="a1", text="Aff train", ror_ids=["r1"])),
+        save("openalex_sample/train.jsonl", dict(id="o1", text="OA train", ror_ids=["r2"])),
+    ]
+    inputs = dict(
+        labelled=labelled,
+        teacher=save("teacher_judgments/train.jsonl", dict(text="Teacher full")),
+        synthetic=save("synthetic_non_latin/train.jsonl", dict(text="Synth full")),
+    )
+    validation = dict(affiliations_validation=save("affiliations/validation.jsonl", dict(text="Val full")))
+    tests = [dict(path="test.jsonl", sha256=save(f"{k}/test.jsonl", dict(text=k + " test")))
+             for k in ("affiliations", "datacite", "openalex_sample")]
+    meta = dict(inputs=inputs, eval_inputs=validation, eval_sets=list(validation), exclude_texts=tests)
+    settings = dict(strict=False, held_out_min_p=.5)
+
+    # 1. Flat train.sh layout (no training_data/ subfolder).
+    flat = tmp_path / "flat_train_full"
+    for sub in ("retriever_data", "set_data", "retriever/model", "set_model/model"):
+        (flat / sub).mkdir(parents=True)
+    write_jsonl(str(flat / "retriever_data/train.jsonl.gz"), [dict(q="Aff train", pos="r1", pos_all=["r1"], negs=[])])
+    write_jsonl(str(flat / "set_data/stage1.jsonl.gz"), [dict(s="Teacher full", c=["r1"], y=[1.])])
+    write_jsonl(str(flat / "set_data/stage2.jsonl.gz"), [
+        dict(k="0:a1", s="Aff train", c=["r1"], y=[1.]),
+        dict(k="1:o1", s="OA train", c=["r2"], y=[1.]),
+    ])
+    ret_m = write_manifest(flat / "retriever_data", **meta, **settings)
+    set_m = write_manifest(flat / "set_data", **meta, settings=settings)
+    (flat / "retriever/model/model.safetensors").write_text("ret_w")
+    (flat / "retriever/summary.json").write_text(json.dumps(dict(data_sha256=ret_m["sha256"])))
+    (flat / "set_model/model/model.safetensors").write_text("sm_w")
+    (flat / "set_model/summary.json").write_text(json.dumps(dict(data_sha256=set_m["sha256"])))
+    write_jsonl(str(flat / "set_model/oof.jsonl.gz"), [dict(k="0:a1", c=["r1"], z=[1.0])])
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").symlink_to(sys.executable)
+    base_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                    CODE=str(repo), DATA=str(data), RECORDS=str(records_dir),
+                    MODE="full", STEP="audit", WORK=str(tmp_path / "work"))
+
+    out_flat = tmp_path / "audit_flat"
+    proc1 = subprocess.run(["bash", str(repo / "jobs/strict_accelerated.sh")],
+                           env=dict(base_env, FAST_ROOT=str(flat), RUN=str(out_flat)),
+                           capture_output=True, text=True, check=False)
+    assert proc1.returncode == 0, proc1.stderr or proc1.stdout
+    rep_flat = json.loads((out_flat / "audit.json").read_text())
+    assert "retriever/summary.json" in rep_flat["foundation"]
+    assert "set_model/oof.jsonl.gz" in rep_flat["foundation"]
+
+    # 2. Packaged /fast layout (weights at root, summaries/data under training_data/).
+    pkg = tmp_path / "pkg_fast"
+    for sub in ("retriever", "set_model", "training_data/retriever", "training_data/set_model"):
+        (pkg / sub).mkdir(parents=True)
+    import shutil
+    shutil.copytree(flat / "retriever_data", pkg / "training_data/retriever_data")
+    shutil.copytree(flat / "set_data", pkg / "training_data/set_data")
+    (pkg / "retriever/model.safetensors").write_text("ret_w")
+    (pkg / "set_model/model.safetensors").write_text("sm_w")
+    shutil.copyfile(flat / "retriever/summary.json", pkg / "training_data/retriever/summary.json")
+    shutil.copyfile(flat / "set_model/summary.json", pkg / "training_data/set_model/summary.json")
+    shutil.copyfile(flat / "set_model/oof.jsonl.gz", pkg / "training_data/set_model/oof.jsonl.gz")
+
+    out_pkg = tmp_path / "audit_pkg"
+    proc2 = subprocess.run(["bash", str(repo / "jobs/strict_accelerated.sh")],
+                           env=dict(base_env, FAST_ROOT=str(pkg), RUN=str(out_pkg)),
+                           capture_output=True, text=True, check=False)
+    assert proc2.returncode == 0, proc2.stderr or proc2.stdout
+    rep_pkg = json.loads((out_pkg / "audit.json").read_text())
+    assert rep_pkg["foundation"] == rep_flat["foundation"]

@@ -197,12 +197,12 @@ def main(argv=None):
         cal_oof_from_fit = False
         if fit_report_path.is_file():
             fit_report = json.loads(fit_report_path.read_text())
-            cal_oof_from_fit = "calibration" in fit_report.get("reviewer", {})
+            cal_oof_from_fit = bool(fit_report.get("reviewer", {}).get("calibration"))
         if not cal_oof_from_fit:
             print(
                 "warning: CALIBRATE_REVIEWER=1 requested, but upstream STEP=fit did not hold out "
                 "reserve_for_gate strings; set CALIBRATE_REVIEWER=1 in both STEP=fit and STEP=replay "
-                "for strictly out-of-fold Platt fitting",
+                "to keep those strings held out across Phase 5 reviewer stages",
                 file=sys.stderr,
                 flush=True,
             )

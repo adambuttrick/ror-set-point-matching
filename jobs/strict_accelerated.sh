@@ -34,10 +34,10 @@ if [ "$MODE" = unseen ]; then need "$HELD"; fi
 case "$STEP" in
     audit)
         DATA=${DATA:-/dataset/data}
-        RET_AUDIT=$FAST_ROOT/retriever
-        if [ ! -d "$RET_AUDIT" ]; then RET_AUDIT=$TRAIN_ROOT/retriever; fi
-        SM_AUDIT=$FAST_ROOT/set_model
-        if [ ! -d "$SM_AUDIT" ]; then SM_AUDIT=$TRAIN_ROOT/set_model; fi
+        RET_AUDIT=$TRAIN_ROOT/retriever
+        if [ ! -d "$RET_AUDIT/model" ] && [ -d "$FAST_ROOT/retriever" ]; then RET_AUDIT=$FAST_ROOT/retriever; fi
+        SM_AUDIT=$TRAIN_ROOT/set_model
+        if [ ! -d "$SM_AUDIT/model" ] && [ -d "$FAST_ROOT/set_model" ]; then SM_AUDIT=$FAST_ROOT/set_model; fi
         need "$DATA" "$TRAIN_ROOT/retriever_data" "$TRAIN_ROOT/set_data" "$RET_AUDIT" "$SM_AUDIT"
         describe_job
         mkdir -p "$RUN"

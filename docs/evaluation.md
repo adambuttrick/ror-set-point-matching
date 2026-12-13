@@ -12,7 +12,7 @@ This document tells how to evaluate a matcher on the labeled splits of the datas
 
 ## Fast matcher
 
-The [test table](#test-splits) includes `ror-set-point-fast` for each split and source. It uses one set of weights for all tests. The full matcher uses different weights for the unseen test.
+The [test table](#test-splits) includes the published `ror-set-point-fast` v1 model for each split and source. That published bundle uses one strict-mode set of weights for all tests, whereas Phase 5 training also supports `MODE=full` for non-unseen deployments. The full matcher uses different weights for the unseen test.
 
 Use the [strict comparison](institution-suite.md) to compare both matchers with the same retriever and training exclusions. Download the [CSV](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/resolve/main/evaluation/results.csv) for results by source, script and label type.
 
@@ -212,7 +212,7 @@ The repository uses two distinct protocols in [the training job](../jobs/train.s
 | `full` | Affiliations and OpenAlex training | Affiliations | Affiliations, DataCite, OpenAlex |
 | `unseen` | Unseen-institutions training | Affiliations and unseen institutions | All four, including unseen institutions |
 
-The full-mode human training file contains 1,947 of the 1,957 unseen test strings with their labels. The other ten match strings in the three ordinary tests after normalization, so the full training build excluded them. The [fast matcher](training-5-fast.md) uses only the strict protocol. The audit found no matching evaluation strings and no held-out positives. All 1,255 held-out records remain available as candidates.
+The full-mode human training file contains 1,947 of the 1,957 unseen test strings with their labels. The other ten match strings in the three ordinary tests after normalization, so the full training build excluded them. The published [fast matcher](training-5-fast.md) v1 release uses the strict protocol, while custom Phase 5 builds with `MODE=full` are evaluated only on `affiliations/validation` and the three ordinary test splits. The strict audit found no matching evaluation strings and no held-out positives. All 1,255 held-out records remain available as candidates.
 
 ### Notes
 

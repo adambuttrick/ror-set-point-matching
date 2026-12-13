@@ -96,9 +96,10 @@ def _foundation_hashes(retriever_model=None, set_model=None):
                 continue
             foundation[f"{prefix}/model/{rel}"] = sha256(p)
         for extra in extras:
-            extra_path = folder / extra
-            if extra_path.is_file():
-                foundation[f"{prefix}/{extra}"] = sha256(extra_path)
+            for extra_path in (folder / extra, folder.parent / "training_data" / prefix / extra):
+                if extra_path.is_file():
+                    foundation[f"{prefix}/{extra}"] = sha256(extra_path)
+                    break
     return foundation
 
 
