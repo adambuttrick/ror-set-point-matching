@@ -43,7 +43,21 @@ Of the 1,957 unseen test strings, 1,694 name a held-out institution. These strin
 | Model | Held-out links found | Micro recall | Macro recall | Exact match |
 |---|---:|---:|---:|---:|
 | ror-set-point | 1,583 | 90.20% | 89.91% | 84.12% |
+| ror-set-point-fast (`control`, pre-replay) | 1,582 | 90.14% |  |  |
 | ror-set-point-fast | 1,572 | 89.57% | 88.84% | 83.29% |
+
+### Pre-replay control comparison
+
+The evaluation job also scores `control`, the initial fast reviewer before the final hard-example replay pass. Comparing `control` with `ror-set-point-fast` shows a precision-for-recall trade-off on unseen institutions.
+
+| Split | Model | Exact answers | Precision | Recall | Held-out TP |
+|---|---|---:|---:|---:|---:|
+| Unseen validation (1,914 rows) | ror-set-point-fast (`control`, pre-replay) | 1,570 | 96.62% | 87.70% | 1,608 |
+| | ror-set-point-fast (post-replay) | 1,564 | 96.74% | 87.36% | 1,601 |
+| Unseen test (1,957 rows) | ror-set-point-fast (`control`, pre-replay) | 1,649 | 94.22% | 87.75% | 1,582 |
+| | ror-set-point-fast (post-replay) | 1,650 | 94.63% | 87.37% | 1,572 |
+
+On unseen validation, pre-replay `control` reaches 2,887 TP and 101 FP, compared with 2,876 TP and 97 FP after replay. That removes 4 false positives while losing 11 true positives, 7 held-out true positives and 6 exact answers. On unseen test, replay lifts precision by 0.41 percentage points (141 to 130 FP) and gains 1 exact answer (1,649 to 1,650). That gain costs 10 true positives, all on held-out institutions (2,299 to 2,289 overall TP; 1,582 to 1,572 held-out TP), keeping F1 nearly unchanged at 90.85% vs 90.87%.
 
 ## Fast matcher results by source and label
 
@@ -103,6 +117,6 @@ jobs/submit.sh institution_eval --flavor h200 --timeout 25m --detach \
 
 Each model runs once per split. The job writes `report.json`, `results.csv` and one summary per split. It keeps individual answers in memory only. The report omits intersections with fewer than ten rows. An empty rate means its denominator was zero.
 
-The CSV has one row per matcher for each of 69 groups. The `model` column gives `full` or `fast`. The `model_name` column gives the name in the results table. Rates use percentages. The `fast_vs_full_*` columns on the fast row give paired differences in percentage points. A positive difference means the fast matcher scored higher.
+The CSV has one row per matcher for each of 69 groups. The `model` column gives `full` or `fast`. The `model_name` column gives the name in the results table. Rates use percentages. The `fast_vs_full_*` columns on the fast row give paired differences in percentage points. A positive difference means the fast matcher scored higher. To also export the pre-replay `control` rows (`fast_control` / `ror-set-point-fast-control`) and `fast_vs_control_*` paired columns from `report.json`, run `python jobs/suite_csv.py --report <report.json> --out <results.csv> --include-control`.
 
 A known record has a positive label in either audited training stage of the set model. The known and new groups differ from the list of 1,255 held-out institutions.

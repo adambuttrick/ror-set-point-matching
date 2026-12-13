@@ -11,7 +11,7 @@ The repository contains the code that trains the models, runs the matcher and ev
 | Full | All candidates together | 640 | [Standard weights](#full-matcher) or [strict weights](docs/inference.md#strict-full-matcher) |
 | Fast | A shortlist of candidates | 3,257 | [Fast matcher](#fast-matcher) |
 
-On one NVIDIA H200, the fast matcher processed **5.09×** as many distinct strings per second as the full matcher. The [speed measurement](docs/inference.md#speed-on-one-h200) used the strict training split for both matchers. It excludes startup and disk access.
+On one NVIDIA H200, the fast matcher processed **5.09×** as many distinct strings per second as the serial full-matcher baseline (`640` vs `3,257` strings per second on the validation job; `623` vs `3,139`, or `5.03×`, on the test job). That [speed measurement](docs/inference.md#speed-on-one-h200) timed warm throughput on 20,000 distinct stage-1 teacher strings before we added pipelined integer-index matching and cross-chunk caching. It excludes startup and disk access. Inputs with more multi-institution strings or more non-Latin text route a larger share of strings to 8-candidate shortlists instead of 4, which lowers throughput relative to that slice.
 
 With the same training exclusions, the full matcher had higher precision on all four tests. See the [results by source](#results) and [scores for the strict split](docs/institution-suite.md).
 
@@ -26,18 +26,18 @@ flowchart TB
     S(["Affiliation string"])
     R["E5 retriever<br/>Top 32 records"]
     L["Lexical index<br/>Up to 10 records"]
-    C["Remove duplicates<br/>32–42 candidates"]
+    C["Remove duplicates<br/>32 to 42 candidates"]
     S --> R --> C
     S --> L --> C
 
     F["<b>Full matcher</b><br/>Shuffle all candidates"]
-    M["mmBERT reads<br/>the string and all<br/>32–42 candidates"]
+    M["mmBERT reads<br/>the string and all<br/>32 to 42 candidates"]
     P["Keep calibrated<br/>probabilities ≥ 0.5"]
     C --> F --> M --> P
 
     Q["<b>Fast matcher</b><br/>Rank with E5 vectors"]
     V["mmBERT reads<br/>the top 4 or 8 and any<br/>others scoring ≥ 0.5"]
-    T["Keep reviewer<br/>scores ≥ 0.4377"]
+    T["Keep shifted reviewer<br/>scores ≥ 0.5"]
     C --> Q --> V --> T
 
     A(["ROR IDs and scores"])
@@ -59,7 +59,7 @@ flowchart TB
 | Token | A unit of text, for example a word or a part of a word |
 | Vector | A list of numbers that a model makes from a text. Texts with similar meanings get similar vectors |
 | Candidate | A ROR record that stage 1 finds for a string. Stage 2 examines only the candidates |
-| p | In full mode, the calibrated probability of a link. In fast mode, the reviewer's score for that link |
+| p | In full mode, the calibrated probability of a link. In fast mode, the reviewer's score shifted so the default cutoff is 0.5, or the raw reviewer sigmoid with `--raw-fast-scores` |
 | Calibrated | p is calibrated when it is equal to the frequency of correct answers. For example, 80% of the candidates with p = 0.8 are correct |
 | Answer | The ROR IDs that the matcher gives for a string. An answer can be empty |
 
@@ -86,11 +86,11 @@ The model averages the token vectors for each record and gives the record a scor
 
 A small model ranks the candidates using the retriever's token vectors and the search results. If the second-highest score is below 0.1, the matcher takes the top four candidates. Otherwise, it takes the top eight. It also keeps any other candidate with a score of at least 0.5.
 
-The matcher shuffles this shortlist. The reviewer uses all 22 layers of mmBERT to read each string and its shortlist together. It returns each record with a reviewer score of at least 0.4377. These scores are uncalibrated. See [phase 5](docs/training-5-fast.md) for training details.
+The matcher shuffles this shortlist. The reviewer uses all 22 layers of mmBERT to read each string and its shortlist together. By default, `FastMatcher` applies an exact decision-preserving monotone Platt shift (`a = 1.0`, `b = 0.25055`) that maps the 0.4377 reviewer cutoff to `p >= 0.5` without changing any binary match decision. Pass `--raw-fast-scores` to emit the unshifted reviewer sigmoids at the 0.4377 cutoff. Routers using the v2 schema (`review-benefit-v2`) can also store full out-of-fold Platt parameters `(a, b)`. See [phase 5](docs/training-5-fast.md) for training details.
 
 ### The meaning of "set point"
 
-The name comes from two parts of the matcher. The set model reads the candidates as one set. In the full matcher, p = 0.5 is the cutoff for a match.
+The name comes from two parts of the matcher. The set model reads the candidates as one set. In both matchers, p = 0.5 is the default cutoff for a match.
 
 ## Relationship to openalex-affiliation-matcher
 
@@ -121,10 +121,10 @@ Exact match is the percentage of strings for which the matcher returns the compl
 
 - **v3.0.0, local** uses the public components of openalex-affiliation-matcher. Its training included some unseen test strings, so that row cannot measure performance on new institutions.
 - **Baseline** uses the [retrained pair scorer and chooser](https://huggingface.co/adambuttrick/ror-set-point-pair-scorer-baseline). Its unseen result uses a separate model trained on the institution split.
-- **ror-set-point** scores all candidates. It uses the standard weights for Affiliations, DataCite and OpenAlex. The unseen result uses a separate model trained with the strict institution holdout.
-- **ror-set-point-fast** uses [one model](https://huggingface.co/adambuttrick/ror-set-point-matching-fast) for every row. Its training excluded all four tests, both validation splits and positive labels for 1,255 held-out institutions.
+- **ror-set-point** scores all candidates. It uses standard full-institution weights for Affiliations, DataCite and OpenAlex. Its unseen row uses a separate model trained with the strict 1,255-institution holdout.
+- **ror-set-point-fast** uses [one model](https://huggingface.co/adambuttrick/ror-set-point-matching-fast) trained with the strict 1,255-institution holdout for every row. Its training excluded all four tests, both validation splits and positive labels for 1,255 held-out institutions.
 
-The training data differs between the standard full matcher and the fast matcher. To compare both matchers with the same exclusions, see the [strict results by source and script](docs/institution-suite.md).
+**Training protocol note.** In the table below, `ror-set-point` uses standard full-institution weights on Affiliations, DataCite and OpenAlex, while `ror-set-point-fast` uses the strict 1,255-institution holdout weights everywhere. To compare both matchers under the same strict holdout, see [docs/institution-suite.md](docs/institution-suite.md). Under matched strict exclusions, `ror-set-point-fast` differs from strict `ror-set-point` by 0.25 percentage points in exact match on `affiliations` (91.53% vs 91.78%) and leads by +0.50 percentage points in exact match on `datacite` (94.00% vs 93.50%).
 
 | Test split | Strings | System | Exact match | Precision | Recall |
 |---|---:|---|---:|---:|---:|
@@ -210,7 +210,7 @@ Run the commands from the project folder. See [inference](docs/inference.md) for
 
 ### Fast matcher
 
-Put one affiliation per line in `strings.txt`. These commands use the dataset's ROR v2.14 records and the fast model. Allow more than 24 GB of GPU memory for loading. We tested on an H200.
+Put one affiliation per line in `strings.txt`. These commands use the dataset's ROR v2.14 records and the fast model. `FastMatcher` streams record projections in chunks during startup without keeping unprojected layer-8 states in memory. It uses about **3.9 GiB** of resident GPU memory and stays under **7 GiB** peak at `--batch-tokens 65536`, or about **2.6 GiB** resident with `--quantize-index`. It runs comfortably on 8 GB to 24 GB GPUs such as L4, A10G, T4 and RTX cards, as well as H200.
 
 ```sh
 uv run hf download adambuttrick/ror-set-point-matching-train-validation-test --repo-type dataset \
@@ -218,10 +218,13 @@ uv run hf download adambuttrick/ror-set-point-matching-train-validation-test --r
 uv run hf download adambuttrick/ror-set-point-matching-fast --local-dir fast \
     --exclude "training_data/*" "evaluation/*"
 uv run python -m ror_set_point.inference.match run --fast fast \
-    --records dataset/data/ror_records --input strings.txt --out answers.jsonl --workers 21
+    --records dataset/data/ror_records --fast-cache fast_index.safetensors \
+    --input strings.txt --out answers.jsonl --workers 21
 ```
 
-For JSON Lines input, use `--input strings.jsonl` with fields `id` and `text`. The output field `p` contains the reviewer scores. Do not interpret these scores as calibrated probabilities.
+`--fast-cache fast_index.safetensors` saves the ~2.8 GB pre-projected record index so warm runs skip E5 record encoding. The loader hashes decompressed record bytes, so `records.jsonl.gz` from `jobs/ror_data.sh` matches `train.jsonl` automatically. Pass `--allow-new-records` to run against a newer ROR release such as v2.15 or later. You can also set `--batch-tokens`, `--batch-size`, `--dedup-cache` (default `200000` distinct strings across chunks, `0` turns it off) and `--fp8` on Hopper GPUs. See [inference](docs/inference.md#fast-matcher) for all options.
+
+For JSON Lines input, use `--input strings.jsonl` with fields `id` and `text`. By default, `p` applies a decision-preserving monotone Platt shift (`a = 1.0`, `b = 0.25055`) so accepted matches have `p >= 0.5` with the exact binary decisions of the 0.4377 reviewer cutoff. Pass `--raw-fast-scores` to emit unshifted reviewer sigmoids at the 0.4377 cutoff. Because the v1 bundle shifts the cutoff without re-fitting the slope, do not treat default v1 scores as out-of-fold calibrated probabilities.
 
 ### Full matcher
 
