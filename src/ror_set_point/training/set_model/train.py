@@ -30,8 +30,11 @@ import torch
 import torch.nn.functional as F
 
 from ror_set_point.common.io import check_manifest, read_jsonl, write_jsonl
-from ror_set_point.inference.set_model import Packer, SetModel, calibrate, load_encoder, scores
+from ror_set_point.inference.set_model import (
+    Packer, SetModel, calibrate, flash_attn_available, load_encoder, packed_scores, scores,
+)
 from ror_set_point.training.retriever.train import fix_gemma_config
+from ror_set_point.training.set_model.packed import train_packed
 
 
 def targets(rows, n, dev):
@@ -44,6 +47,9 @@ def targets(rows, n, dev):
 
 
 def train(model, packer, rows, epochs, lr, steps, rng, a, dev, log, tag):
+    rows = [r for r in rows if r["c"] and ("m" not in r or any(r["m"]))]
+    if not rows:
+        raise ValueError("no unmasked candidates to train on")
     order = []
     for _ in range(epochs):
         o = list(range(len(rows)))
@@ -60,6 +66,8 @@ def train(model, packer, rows, epochs, lr, steps, rng, a, dev, log, tag):
         B = [rows[i] for i in order[(step * a.batch_size) % len(order):][:a.batch_size]]
         ids, mask, seg, n = packer([(r["s"], r["c"]) for r in B], dev)
         y, real = targets(B, n, dev)
+        if not real.any():
+            continue
         with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
             z = model(ids, mask, seg, n)
         loss = F.binary_cross_entropy_with_logits(z[real], y[real])
@@ -154,6 +162,8 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--epochs2", type=int, default=2)
     ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--batch-tokens", type=int, default=16384)
+    ap.add_argument("--no-packed", action="store_true")
     ap.add_argument("--string-length", type=int, default=96)
     ap.add_argument("--record-length", type=int, default=64)
     ap.add_argument("--max-length", type=int, default=3072)
@@ -166,7 +176,7 @@ def main():
     ap.add_argument("--stage1", help="a file of the stage 1 weights: read when it exists, else written")
     a = ap.parse_args()
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    from transformers import AutoTokenizer
+    from transformers import AutoConfig, AutoTokenizer
     os.makedirs(a.out)
     os.makedirs(os.path.join(a.out, "predictions"))
     logf = open(os.path.join(a.out, "train_log.txt"), "w", encoding="utf-8")
@@ -178,8 +188,15 @@ def main():
 
     t_start = time.time()
     dev = torch.device(a.device)
+    use_packed = (
+        dev.type == "cuda"
+        and not a.no_packed
+        and flash_attn_available()
+        and AutoConfig.from_pretrained(a.base, revision=a.base_revision).model_type == "modernbert"
+    )
     settings = {k: v for k, v in vars(a).items() if k not in ("data", "out")}
-    log(f"device {torch.cuda.get_device_name(0) if dev.type == 'cuda' else dev.type}; settings {json.dumps(settings)}")
+    log(f"device {torch.cuda.get_device_name(0) if dev.type == 'cuda' else dev.type}; packed {use_packed}; "
+        f"settings {json.dumps(settings)}")
     manifest = check_manifest(a.data, ("records.jsonl.gz", "stage1.jsonl.gz", "stage2.jsonl.gz", "eval.jsonl.gz"))
     folds = manifest["folds"]
     torch.manual_seed(a.seed)
@@ -192,23 +209,46 @@ def main():
     S2 = list(read_jsonl(os.path.join(a.data, "stage2.jsonl.gz"), a.limit))
     EV = list(read_jsonl(os.path.join(a.data, "eval.jsonl.gz"), a.limit))
     log(f"stage 1 {len(S1):,} rows, stage 2 {len(S2):,}, evaluation {len(EV):,}")
-    model = SetModel(load_encoder(a.base, a.base_revision)).to(dev)
-    summary = {"settings": settings, "params": sum(p.numel() for p in model.parameters()),
+    model = SetModel(load_encoder(
+        a.base, a.base_revision,
+        attn_implementation="flash_attention_2" if use_packed else None,
+    )).to(dev)
+    summary = {"settings": settings, "packed": use_packed, "params": sum(p.numel() for p in model.parameters()),
                "data_sha256": manifest["sha256"]}
+
+    def run_train(rows, epochs, lr, steps, tag, seed):
+        if use_packed:
+            return train_packed(
+                model, packer, rows, epochs=epochs, lr=lr, batch_tokens=a.batch_tokens,
+                seed=seed, max_steps=None if steps < 0 else steps, log=log, tag=tag,
+                log_every=a.log_every,
+            )
+        return train(model, packer, rows, epochs, lr, steps, rng, a, dev, log, tag)
+
+    def score_items(items):
+        if use_packed:
+            with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+                return packed_scores(model, packer, items, dev, batch_tokens=65536)
+        return scores(model, packer, items, dev)
 
     key = {"stage1.jsonl.gz": manifest["sha256"]["stage1.jsonl.gz"],
            **{x: settings[x] for x in ("base", "base_revision", "lr", "batch_size", "string_length", "record_length",
                                        "max_length", "seed", "limit", "steps1")}}
+    if use_packed:
+        key["packed"] = True
+        key["batch_tokens"] = a.batch_tokens
     if a.stage1 and os.path.exists(a.stage1):
         saved = torch.load(a.stage1, map_location="cpu")
         if saved["key"] != key:
             raise SystemExit(f"{a.stage1} has other stage 1 rows or settings: {saved['key']}")
         model.load_state_dict(saved["state"])
-        rng.shuffle(list(range(len(S1))))  # as train() does, so that stage 2 gets the same order
+        if not use_packed:
+            s1_active = sum(1 for r in S1 if r["c"] and ("m" not in r or any(r["m"])))
+            rng.shuffle(list(range(s1_active)))  # as train() does, so that stage 2 gets the same order
         summary["stage1"] = {"from": a.stage1}
         log(f"stage 1 weights from {a.stage1}")
     else:
-        summary["stage1"] = train(model, packer, S1, 1, a.lr, a.steps1, rng, a, dev, log, "s1")
+        summary["stage1"] = run_train(S1, 1, a.lr, a.steps1, "s1", a.seed)
     state1 = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
     if a.stage1 and not os.path.exists(a.stage1):
         torch.save({"key": key, "state": state1}, a.stage1)
@@ -219,10 +259,9 @@ def main():
         model.load_state_dict(state1)
         tr = [r for r in S2 if r["fold"] != f]
         te = [r for r in S2 if r["fold"] == f]
-        summary[f"stage2_fold{f}"] = train(model, packer, tr, a.epochs2, a.lr / 2, steps2, rng, a, dev, log,
-                                           f"s2 fold {f}")
+        summary[f"stage2_fold{f}"] = run_train(tr, a.epochs2, a.lr / 2, steps2, f"s2 fold {f}", a.seed + 1 + f)
         te_oof = oof_inputs(te)
-        z = scores(model, packer, [(s, c) for _, s, c, _, _ in te_oof], dev)
+        z = score_items([(s, c) for _, s, c, _, _ in te_oof])
         for (k, _, c, y, missed), zz in zip(te_oof, z):
             row = {"k": k, "c": c, "y": y, "z": zz}
             if missed:
@@ -234,12 +273,12 @@ def main():
         json.dump(cal, f, indent=1)
     write_jsonl(os.path.join(a.out, "oof.jsonl.gz"), oof)
     model.load_state_dict(state1)
-    summary["stage2_full"] = train(model, packer, S2, a.epochs2, a.lr / 2, steps2, rng, a, dev, log, "s2 full")
+    summary["stage2_full"] = run_train(S2, a.epochs2, a.lr / 2, steps2, "s2 full", a.seed + 1 + folds)
 
     if dev.type == "cuda":
         torch.cuda.synchronize()
     t0 = time.time()
-    z = scores(model, packer, [(r["s"], r["c"]) for r in EV], dev)
+    z = score_items([(r["s"], r["c"]) for r in EV])
     if dev.type == "cuda":
         torch.cuda.synchronize()
     summary["evaluation_strings_per_second"] = round(len(EV) / max(time.time() - t0, 1e-9), 1)
