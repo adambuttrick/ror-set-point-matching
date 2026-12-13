@@ -54,6 +54,17 @@ def sha256(path):
     return h.hexdigest()
 
 
+def content_sha256(path):
+    """SHA-256 of the decompressed bytes of path (.gz streams through gzip; plain files match sha256)."""
+    if str(path).endswith(".gz"):
+        h = hashlib.sha256()
+        with gzip.open(path, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        return h.hexdigest()
+    return sha256(path)
+
+
 def write_manifest(out_dir, **fields):
     """Write out_dir/manifest.json: the given fields, and the sha256 of every other file in out_dir."""
     files = sorted(os.path.relpath(os.path.join(r, x), out_dir) for r, _, xs in os.walk(out_dir) for x in xs)

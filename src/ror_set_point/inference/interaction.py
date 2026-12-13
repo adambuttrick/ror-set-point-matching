@@ -1,6 +1,9 @@
 """Set scoring from a single query encoding and cached E5 passage tokens."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import os
 from pathlib import Path
-from typing import NamedTuple
+import sys
 
 import numpy as np
 import torch
@@ -8,42 +11,39 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
 
-from ror_set_point.common.io import sha256
-from ror_set_point.common.records import read_records, records_file
-from .interaction_alignment import SCHEMA, AlignedInputs, TokenAlignment
+from ror_set_point.common.io import content_sha256, sha256
+from ror_set_point.common.records import load_records, records_file
+from .interaction_alignment import SCHEMA, SCHEMA_V3, AlignedInputs
 from .interaction_encoder import encode_interactions
 from .interaction_features import interaction_features
+from .interaction_graph import RelationIndex
 from .interaction_model import InteractionModel
 from .match import order, unique
 from .retriever import weights_sha256
+from .set_model import cuda_amp_dtype
 
-
-class Inputs(NamedTuple):
-    index: torch.Tensor
-    query: torch.Tensor
-    features: torch.Tensor
-
-    def select(self, ix):
-        return Inputs(*(t[ix] for t in self))
-
-    @classmethod
-    def join(cls, parts):
-        return cls(*(torch.cat(ts) for ts in zip(*parts, strict=True)))
+PROJECTED_CACHE_SCHEMA = "ror-fast-projected-cache-v1"
+_BUILD_CHUNK = 4096
 
 
 def inverse_frequency(ids, vocab):
     """Smoothed IDF. Each token counts at most once per record."""
+    if len(ids) == 0:
+        return torch.ones(vocab, device=ids.device, dtype=torch.float32)
     tokens = ids.sort(dim=1).values
     first = tokens >= 0
-    first[:, 1:] &= tokens[:, 1:] != tokens[:, :-1]
-    count = torch.bincount(tokens[first], minlength=vocab)
+    if tokens.size(1) > 1:
+        # Out-of-place avoids a PyTorch MPS non-contiguous slice bitwise_and_ corruption bug.
+        diff = torch.cat((torch.ones_like(first[:, :1]), tokens[:, 1:] != tokens[:, :-1]), dim=1)
+        first = first & diff
+    count = torch.bincount(tokens[first].long(), minlength=vocab)
     return ((len(ids) + 1) / (count.float() + 1)).log() + 1
 
 
 def candidate_union(dense, lexical):
     """Keep the 32 dense records first, then novel lexical hits. Return both ranks on device."""
     n = lexical.shape[1]
-    seen = dense[:, :, None] == lexical[:, None, :]
+    seen = (dense[:, :, None] >= 0) & (dense[:, :, None] == lexical[:, None, :])
     pos = torch.arange(n, device=dense.device)
     dense_lex = torch.where(seen, pos, n).amin(-1)
     novel = (lexical >= 0) & ~seen.any(1)
@@ -52,85 +52,377 @@ def candidate_union(dense, lexical):
     return index, lex
 
 
+def _quantize_int8(x):
+    """Symmetric per-vector int8 quantization with fp16 scale."""
+    xf = x.float()
+    scale = (xf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-8)
+    q = (xf / scale).round().clamp(-127, 127).to(torch.int8)
+    return q, scale.to(torch.float16)
+
+
+def _module_sha256(module):
+    h = hashlib.sha256()
+    for name, tensor in sorted(module.state_dict().items()):
+        h.update(name.encode("utf-8"))
+        h.update(tensor.detach().float().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()
+
+
+def _save_safetensors_atomic(tensors, path, metadata):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        save_file(tensors, str(tmp), metadata=metadata)
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _index_key(records_sha, weights_sha, query_tokens, record_tokens, align_k, align_dense_k):
+    if (query_tokens, record_tokens, align_k, align_dense_k) == (48, 48, 8, 6):
+        return {"records": records_sha, "weights": weights_sha, "schema": SCHEMA}
+    return {
+        "records": records_sha,
+        "weights": weights_sha,
+        "schema": SCHEMA_V3,
+        "query_tokens": str(query_tokens),
+        "record_tokens": str(record_tokens),
+        "align_k": str(align_k),
+        "align_dense_k": str(align_dense_k),
+    }
+
+
+def _metadata_matches(meta, expected, *, allow_new_records=False):
+    if meta.get("schema") not in (SCHEMA, SCHEMA_V3):
+        return False
+    if not allow_new_records:
+        return meta == expected
+    return ({k: v for k, v in meta.items() if k != "records"}
+            == {k: v for k, v in expected.items() if k != "records"})
+
+
+def _encoder_kwargs(token_limit):
+    kw = {"token_layer": 8}
+    if token_limit != 48:
+        kw["token_limit"] = token_limit
+    return kw
+
+
+def _tokenize_queries(packer, texts):
+    if not texts:
+        return []
+    return packer.tok(list(texts), add_special_tokens=False, truncation=True, max_length=packer.slen)["input_ids"]
+
+
 class InteractionIndex:
     """The precomputed record table. The retriever owns the corresponding pooled vectors."""
 
-    def __init__(self, matcher, records, cache=None, aligned=False):
+    def __init__(self, matcher, records, cache=None, aligned=True, *, scorer=None, rows=None,
+                 records_sha=None, scorer_sha=None, quantize=False,
+                 query_tokens=None, record_tokens=None, align_k=8, align_dense_k=6):
+        if not aligned:
+            raise ValueError("unaligned interaction index is no longer supported")
         r = matcher.retriever
         if (matcher.k, matcher.lexical_k, matcher.cap) != (32, 10, 42):
             raise ValueError("the interaction model requires 32 dense and 10 lexical candidates")
         self.m, self.device = matcher, r.device
-        self.aligned = aligned
-        self.encoder_args = {"token_layer": 8} if aligned else {}
-        if aligned:
-            from .interaction_graph import RelationIndex
-            self.graph = RelationIndex(records, self.device)
-        self.shared_order = hasattr(matcher.lexical, "submit_indices") and matcher.lexical.ror_ids == r.ids
-        self.key = {"records": sha256(records_file(records)), "weights": weights_sha256(r.model),
-                    "schema": SCHEMA if aligned else "e5-quarters-48-128-v1"}
-        fields = ["slots", "vec", "ids", "idf"] + (["tokens"] if aligned else [])
+        self.aligned = True
+        self.query_tokens = 48 if query_tokens is None else int(query_tokens)
+        self.record_tokens = 48 if record_tokens is None else int(record_tokens)
+        if scorer is not None and align_k == 8 and align_dense_k == 6:
+            align_k = scorer.model.alignment.align_k
+            align_dense_k = scorer.model.alignment.align_dense_k
+        self.align_k = int(align_k)
+        self.align_dense_k = int(align_dense_k)
+        self.quantize = bool(quantize)
+        self.slots = None
+        self.tokens = None
+        self.vec_scale = None
+
+        rows = load_records(records) if rows is None else rows
+        self.graph = RelationIndex(rows, self.device)
+        self.shared_order = (
+            hasattr(matcher.lexical, "submit_indices")
+            and getattr(matcher.lexical, "ror_ids", None) == getattr(r, "ids", None)
+        )
+        rec_sha = content_sha256(records_file(records)) if records_sha is None else records_sha
+        wt_sha = getattr(r, "weights_sha", None) or weights_sha256(r.model)
+        self.key = _index_key(rec_sha, wt_sha, self.query_tokens, self.record_tokens,
+                              self.align_k, self.align_dense_k)
+
+        if scorer is not None:
+            self._init_projected(r, rows, cache, scorer, rec_sha, wt_sha, scorer_sha)
+        else:
+            self._init_raw(r, rows, cache)
+
+    def _init_projected(self, r, rows, cache, scorer, rec_sha, wt_sha, scorer_sha):
+        scorer.table = self
+        scorer.eval()
+        proj_key = {
+            "schema": PROJECTED_CACHE_SCHEMA,
+            "records": rec_sha,
+            "weights": wt_sha,
+            "scorer": scorer_sha or _module_sha256(scorer),
+            "record_tokens": str(self.record_tokens),
+            "quantize": "1" if self.quantize else "0",
+        }
+        vec_dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+        amp_dtype = cuda_amp_dtype() if self.device.type == "cuda" else torch.float32
+        if cache and Path(cache).is_file():
+            with safe_open(cache, framework="pt", device=str(self.device)) as f:
+                if f.metadata() == proj_key:
+                    self.vec = f.get_tensor("vec")
+                    self.ids = f.get_tensor("ids")
+                    self.idf = f.get_tensor("idf")
+                    scorer.projected_slots = f.get_tensor("projected_slots").to(amp_dtype)
+                    scorer.projected_tokens = f.get_tensor("projected_tokens")
+                    if self.quantize:
+                        self.vec_scale = f.get_tensor("vec_scale")
+                        scorer.projected_tokens_scale = f.get_tensor("projected_tokens_scale")
+                    else:
+                        self.vec = self.vec.to(vec_dtype)
+                        scorer.projected_tokens = scorer.projected_tokens.to(amp_dtype)
+                        self.vec_scale = None
+                        scorer.projected_tokens_scale = None
+                    if r.vectors is None:
+                        r.vectors = f.get_tensor("retriever_vectors").to(vec_dtype)
+                    return
+            print(f"rebuilding fast cache {cache} (metadata differs)", file=sys.stderr, flush=True)
+
+        texts = [row["text"] for row in rows]
+        n = len(texts)
+        enc_kw = _encoder_kwargs(self.record_tokens)
+        vec_buf = ids_buf = slots_proj = toks_proj = vec_scale_buf = toks_scale_buf = rv_buf = None
+        with torch.no_grad():
+            if n == 0:
+                pooled, slots_c, vec_c, ids_c, tokens_c = encode_interactions(
+                    r.model, [], "passage", 128, **enc_kw
+                )
+                with torch.autocast("cuda", dtype=amp_dtype, enabled=self.device.type == "cuda"):
+                    ps = scorer.model._slots(slots_c.float())
+                    pt = scorer.model.alignment.encode(tokens_c)
+                self.ids = ids_c.to(torch.int32)
+                scorer.projected_slots = ps
+                if r.vectors is None:
+                    r.vectors = pooled
+                if self.quantize:
+                    self.vec = vec_c.to(torch.int8)
+                    self.vec_scale = vec_c.new_empty((0, ids_c.shape[1], 1), dtype=torch.float16)
+                    scorer.projected_tokens = pt.to(torch.int8)
+                    scorer.projected_tokens_scale = pt.new_empty((0, ids_c.shape[1], 1), dtype=torch.float16)
+                else:
+                    self.vec = vec_c
+                    scorer.projected_tokens = pt
+                    scorer.projected_tokens_scale = None
+            else:
+                for start in range(0, n, _BUILD_CHUNK):
+                    end = min(start + _BUILD_CHUNK, n)
+                    pooled, slots_c, vec_c, ids_c, tokens_c = encode_interactions(
+                        r.model, texts[start:end], "passage", 128, **enc_kw
+                    )
+                    pad_mask = (ids_c < 0).unsqueeze(-1)
+                    with torch.autocast("cuda", dtype=amp_dtype, enabled=self.device.type == "cuda"):
+                        ps = scorer.model._slots(slots_c.float())
+                        pt = scorer.model.alignment.encode(tokens_c.masked_fill(pad_mask, 0))
+                        pt = pt.masked_fill(pad_mask, 0)
+                    del slots_c, tokens_c
+                    if self.quantize:
+                        vec_q, vec_sc = _quantize_int8(vec_c)
+                        pt_q, pt_sc = _quantize_int8(pt)
+                        del vec_c, pt
+                    if ids_buf is None:
+                        s_len, v_dim = ids_c.shape[1], vec_q.shape[2] if self.quantize else vec_c.shape[2]
+                        ids_buf = torch.empty((n, s_len), device=self.device, dtype=torch.int32)
+                        slots_proj = torch.empty((n, 4, ps.shape[-1]), device=self.device, dtype=ps.dtype)
+                        if r.vectors is None:
+                            rv_buf = torch.empty((n, pooled.shape[-1]), device=self.device, dtype=pooled.dtype)
+                        if self.quantize:
+                            vec_buf = torch.empty((n, s_len, v_dim), device=self.device, dtype=torch.int8)
+                            vec_scale_buf = torch.empty((n, s_len, 1), device=self.device, dtype=torch.float16)
+                            toks_proj = torch.empty((n, s_len, pt_q.shape[-1]), device=self.device, dtype=torch.int8)
+                            toks_scale_buf = torch.empty((n, s_len, 1), device=self.device, dtype=torch.float16)
+                        else:
+                            vec_buf = torch.empty((n, s_len, v_dim), device=self.device, dtype=vec_c.dtype)
+                            toks_proj = torch.empty((n, s_len, pt.shape[-1]), device=self.device, dtype=pt.dtype)
+                    ids_buf[start:end] = ids_c.to(torch.int32)
+                    slots_proj[start:end] = ps
+                    if rv_buf is not None:
+                        rv_buf[start:end] = pooled
+                    if self.quantize:
+                        vec_buf[start:end] = vec_q
+                        vec_scale_buf[start:end] = vec_sc
+                        toks_proj[start:end] = pt_q
+                        toks_scale_buf[start:end] = pt_sc
+                        del vec_q, vec_sc, pt_q, pt_sc
+                    else:
+                        vec_buf[start:end] = vec_c
+                        toks_proj[start:end] = pt
+                        del vec_c, pt
+                    del pooled, ids_c, ps
+                self.vec = vec_buf
+                self.ids = ids_buf
+                self.vec_scale = vec_scale_buf
+                scorer.projected_slots = slots_proj
+                scorer.projected_tokens = toks_proj
+                scorer.projected_tokens_scale = toks_scale_buf
+                if rv_buf is not None:
+                    r.vectors = rv_buf
+        self.idf = inverse_frequency(self.ids, len(r.model.tokenizer))
+        if cache:
+            tensors = {
+                "retriever_vectors": r.vectors.cpu(),
+                "vec": self.vec.cpu(),
+                "ids": self.ids.cpu(),
+                "idf": self.idf.cpu(),
+                "projected_slots": scorer.projected_slots.cpu(),
+                "projected_tokens": scorer.projected_tokens.cpu(),
+            }
+            if self.quantize:
+                tensors["vec_scale"] = self.vec_scale.cpu()
+                tensors["projected_tokens_scale"] = scorer.projected_tokens_scale.cpu()
+            _save_safetensors_atomic(tensors, cache, proj_key)
+
+    def _init_raw(self, r, rows, cache):
+        fields = ("slots", "vec", "ids", "idf", "tokens")
         if cache and Path(cache).is_file():
             with safe_open(cache, framework="pt", device=str(self.device)) as f:
                 if f.metadata() != self.key:
                     raise ValueError("record cache differs from the retriever or records")
                 for name in fields:
                     setattr(self, name, f.get_tensor(name))
+                target_dtype = (r.vectors.dtype if r.vectors is not None
+                                else (torch.float16 if self.device.type == "cuda" else torch.float32))
                 # A cache built on CUDA can also be read alongside a CPU retriever, and vice versa.
-                self.vec = self.vec.to(r.vectors.dtype)
-                self.slots = self.slots.to(r.vectors.dtype)
-                if aligned:
-                    self.tokens = self.tokens.to(r.vectors.dtype)
+                self.vec = self.vec.to(target_dtype)
+                self.slots = self.slots.to(target_dtype)
+                self.tokens = self.tokens.to(target_dtype)
             return
-        texts = [row["text"] for row in read_records(records)]
-        parts = [encode_interactions(r.model, texts[i:i+8192], "passage", 128, **self.encoder_args)[1:]
-                 for i in range(0, len(texts), 8192)]
-        self.slots, self.vec, self.ids, *extra = (torch.cat(ts) for ts in zip(*parts, strict=True))
-        if aligned:
-            self.tokens, = extra
-        del parts
+
+        texts = [row["text"] for row in rows]
+        n = len(texts)
+        enc_kw = _encoder_kwargs(self.record_tokens)
+        if n == 0:
+            pooled, self.slots, self.vec, ids_c, self.tokens = encode_interactions(
+                r.model, [], "passage", 128, **enc_kw
+            )
+            self.ids = ids_c.to(torch.int32)
+            if r.vectors is None:
+                r.vectors = pooled
+        else:
+            slots_buf = vec_buf = ids_buf = tokens_buf = rv_buf = None
+            for start in range(0, n, _BUILD_CHUNK):
+                end = min(start + _BUILD_CHUNK, n)
+                pooled, slots_c, vec_c, ids_c, tokens_c = encode_interactions(
+                    r.model, texts[start:end], "passage", 128, **enc_kw
+                )
+                if ids_buf is None:
+                    slots_buf = torch.empty((n, *slots_c.shape[1:]), device=self.device, dtype=slots_c.dtype)
+                    vec_buf = torch.empty((n, *vec_c.shape[1:]), device=self.device, dtype=vec_c.dtype)
+                    ids_buf = torch.empty((n, ids_c.shape[1]), device=self.device, dtype=torch.int32)
+                    tokens_buf = torch.empty((n, *tokens_c.shape[1:]), device=self.device, dtype=tokens_c.dtype)
+                    if r.vectors is None:
+                        rv_buf = torch.empty((n, pooled.shape[-1]), device=self.device, dtype=pooled.dtype)
+                slots_buf[start:end] = slots_c
+                vec_buf[start:end] = vec_c
+                ids_buf[start:end] = ids_c.to(torch.int32)
+                tokens_buf[start:end] = tokens_c
+                if rv_buf is not None:
+                    rv_buf[start:end] = pooled
+                del pooled, slots_c, vec_c, ids_c, tokens_c
+            self.slots, self.vec, self.ids, self.tokens = slots_buf, vec_buf, ids_buf, tokens_buf
+            if rv_buf is not None:
+                r.vectors = rv_buf
         self.idf = inverse_frequency(self.ids, len(r.model.tokenizer))
         if cache:
-            Path(cache).parent.mkdir(parents=True, exist_ok=True)
-            save_file({name: getattr(self, name).cpu() for name in fields},
-                      cache, metadata=self.key)
+            _save_safetensors_atomic({name: getattr(self, name).cpu() for name in fields}, cache, self.key)
 
     def prepare(self, texts, pool=None, saved=None):
         """One E5 pass supplies both dense retrieval and token features. saved is for teacher rows only."""
         return self._prepare(texts, pool, saved)
 
-    def prepare_scored(self, texts, pool, scorer):
-        """Score each aligned batch as soon as its lexical results arrive, then gate all rows together."""
-        if not self.aligned:
-            raise ValueError("pipelined scoring requires an aligned interaction index")
+    def prepare_scored(self, texts, pool, scorer, *, risk=False):
+        """Score each aligned batch as soon as its lexical results arrive."""
         scorer.eval()
-        return self._prepare(texts, pool, saved=None, scorer=scorer)
+        return self._prepare(texts, pool, saved=None, scorer=scorer, risk=risk)
 
-    def scored_blocks(self, texts, pool, scorer):
-        """Start every lexical lookup before the first block goes to the GPU for review."""
-        if pool is None or not self.shared_order:
-            yield texts, *self.prepare_scored(texts, pool, scorer)
+    def scored_blocks(self, texts, pool, scorer, *, workers=1, risk=False):
+        """Score texts in 5120-string blocks, overlapping lexical workers when available."""
+        if not texts:
             return
         scorer.eval()
-        lex = self.m.lexical.submit_indices(texts, 10, pool)
-        for start in range(0, len(texts), 5120):
-            block = texts[start:start + 5120]
-            yield block, *self._prepare(block, pool, None, scorer, lex)
-
-    @torch.no_grad()
-    def _prepare(self, texts, pool, saved, scorer=None, lex=None):
-        r = self.m.retriever
-        if saved is None and lex is None:
-            if pool is not None and self.shared_order:
+        if pool is None and workers > 1 and len(texts) > 128 and hasattr(self.m.lexical, "pool"):
+            with self.m.lexical.pool(workers) as owned_pool:
+                yield from self.scored_blocks(texts, owned_pool, scorer, workers=1, risk=risk)
+            return
+        if pool is not None:
+            if self.shared_order:
                 lex = self.m.lexical.submit_indices(texts, 10, pool)
             else:
-                rows = (self.m.lexical.submit(texts, 10, pool) if pool is not None
-                        else self.m.lexical.top_many(texts, 10))
-                lex = ([r.index[x] for x in row] for row in rows)
-        q, slots, vec, ids, *extra = encode_interactions(r.model, texts, "query", r.query_length, **self.encoder_args)
+                r = self.m.retriever
+                lex = ([r.index[x] for x in row] for row in self.m.lexical.submit(texts, 10, pool))
+            for start in range(0, len(texts), 5120):
+                block = texts[start:start + 5120]
+                yield block, *self._prepare(block, pool, None, scorer, lex, risk=risk)
+            return
+        for start in range(0, len(texts), 5120):
+            block = texts[start:start + 5120]
+            yield block, *self._prepare(block, None, None, scorer, None, risk=risk)
+
+    @torch.no_grad()
+    def _prepare(self, texts, pool, saved, scorer=None, lex=None, *, risk=False):
+        r = self.m.retriever
+        if not texts:
+            v_dtype = r.vectors.dtype if r.vectors is not None else torch.float32
+            dim = r.vectors.shape[1] if r.vectors is not None else 768
+            empty = AlignedInputs(
+                torch.empty((0, 42), device=self.device, dtype=torch.long),
+                torch.empty((0, 4, dim), device=self.device, dtype=v_dtype),
+                torch.empty((0, 42, 60), device=self.device, dtype=torch.float32),
+                torch.empty((0, self.query_tokens, dim), device=self.device, dtype=v_dtype),
+                torch.empty((0, self.query_tokens), device=self.device, dtype=torch.int32),
+            )
+            if scorer is None:
+                return empty
+            probs = torch.empty((0, 42), device=self.device, dtype=torch.float32)
+            risk_out = torch.empty((0,), device=self.device, dtype=torch.float32) if risk else None
+            return empty, probs, risk_out
+
+        if saved is None and lex is None:
+            if pool is not None:
+                if self.shared_order:
+                    lex = self.m.lexical.submit_indices(texts, 10, pool)
+                else:
+                    lex = ([r.index[x] for x in row] for row in self.m.lexical.submit(texts, 10, pool))
+            elif self.shared_order and hasattr(self.m.lexical, "many_indices"):
+                lex = iter(self.m.lexical.many_indices(texts, 10))
+            else:
+                lex = ([r.index[x] for x in row] for row in self.m.lexical.top_many(texts, 10))
+
+        enc_kw = _encoder_kwargs(self.query_tokens)
+        q, slots, vec, ids, tokens = encode_interactions(r.model, texts, "query", r.query_length, **enc_kw)
         if saved is None:
-            dense = torch.cat([(x @ r.vectors.T).float().topk(32, 1).indices for x in q.split(1024)])
+            n_rec = r.vectors.size(0)
+            k_dense = min(32, n_rec)
+            if k_dense == 32:
+                dense = torch.cat([(x @ r.vectors.T).float().topk(32, 1).indices for x in q.split(1024)])
+            else:
+                dense = torch.full((len(q), 32), -1, device=q.device, dtype=torch.long)
+                if k_dense > 0:
+                    dense[:, :k_dense] = torch.cat(
+                        [(x @ r.vectors.T).float().topk(k_dense, 1).indices for x in q.split(1024)]
+                    )
             hits = torch.full((len(q), 10), -1, dtype=torch.long, pin_memory=q.is_cuda)
             host = np.asarray(hits)
+
+        q_len = ids.shape[1]
+        trim_lens = None
+        if saved is None and scorer is not None and q_len > 8:
+            pos = torch.arange(1, q_len + 1, device=ids.device)
+            trim_lens = ((ids >= 0) * pos).amax(1).cpu().tolist()
+
+        feat_kw = {"rvec_scale": self.vec_scale} if self.vec_scale is not None else {}
         indices, features, logits = [], [], []
         ranks = torch.arange(42, device=q.device).clamp_max(32)
         for i in range(0, len(q), 512):
@@ -144,33 +436,39 @@ class InteractionIndex:
             else:
                 ix, lexical = saved[0][sel], saved[1][sel]
             indices.append(ix)
-            scores = (r.vectors[ix.clamp_min(0)] @ q[sel, :, None]).squeeze(-1)
-            f = interaction_features(vec[sel], ids[sel], self.vec, self.ids, ix,
-                                     scores, ranks.expand_as(ix), lexical, self.idf)
-            if self.aligned:
-                f = torch.cat((f, self.graph.features(ix, f)), -1)
-                if scorer is not None:
-                    part = AlignedInputs(ix, slots[sel], f, extra[0][sel], ids[sel])
-                    logits.append(scorer(self.slots, part))
+            if r.vectors.size(0) > 0:
+                scores = (r.vectors[ix.clamp_min(0)] @ q[sel, :, None]).squeeze(-1)
+            else:
+                scores = q.new_zeros(ix.shape)
+            if trim_lens is not None:
+                max_valid = max(trim_lens[sel], default=0)
+                t_eff = min(q_len, max(8, ((max_valid + 7) // 8) * 8))
+                vec_s, ids_s, toks_s = vec[sel, :t_eff], ids[sel, :t_eff], tokens[sel, :t_eff]
+            else:
+                vec_s, ids_s, toks_s = vec[sel], ids[sel], tokens[sel]
+            f = interaction_features(vec_s, ids_s, self.vec, self.ids, ix,
+                                     scores, ranks[:ix.size(1)].expand_as(ix), lexical, self.idf, **feat_kw)
+            f = torch.cat((f, self.graph.features(ix, f)), -1)
+            if scorer is not None:
+                part = AlignedInputs(ix, slots[sel], f, toks_s, ids_s)
+                logits.append(scorer(self.slots, part))
             features.append(f)
-        if not self.aligned:
-            return Inputs(torch.cat(indices), slots, torch.cat(features))
-        batch = AlignedInputs(torch.cat(indices), slots, torch.cat(features), extra[0], ids)
+        batch = AlignedInputs(torch.cat(indices), slots, torch.cat(features), tokens, ids)
         if scorer is None:
             return batch
-        probs, risk = scorer.decisions(batch, torch.cat(logits), risk=True)
-        return batch, probs, risk
+        probs, risk_out = scorer.decisions(batch, torch.cat(logits), risk=risk)
+        return batch, probs, risk_out
 
 
 class InteractionScorer(nn.Module):
-    def __init__(self, table=None):
+    def __init__(self, table=None, *, align_k=8, align_dense_k=6, compile=False):
         super().__init__()
         self.table = table
-        features = 60 if table is not None else 48
-        self.model = InteractionModel(features)
-        if table is not None:
-            self.model.alignment = TokenAlignment()
-        self.projected_slots = self.projected_tokens = None
+        features = 60
+        self.model = InteractionModel(features, align_k=align_k, align_dense_k=align_dense_k)
+        self.projected_slots = self.projected_tokens = self.projected_tokens_scale = None
+        self._compiled_model = None
+        self._compile = bool(compile)
         self.register_buffer("mean", torch.zeros(features))
         self.register_buffer("scale", torch.ones(features))
         self.gate = nn.Sequential(nn.Linear(2 * features + 8, 64), nn.SiLU(), nn.Dropout(.15),
@@ -179,40 +477,75 @@ class InteractionScorer(nn.Module):
     @torch.no_grad()
     def project_records(self):
         """Prepare fixed record projections once, after restoring the final model for inference."""
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.table.slots.is_cuda):
+        if self.table is None or self.table.slots is None or self.table.tokens is None:
+            raise ValueError("project_records requires raw slots and tokens on the interaction index")
+        amp_dtype = cuda_amp_dtype() if self.table.slots.is_cuda else torch.bfloat16
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=self.table.slots.is_cuda):
             self.projected_slots = self.model._slots(self.table.slots.float())
             self.projected_tokens = torch.cat([self.model.alignment.encode(x) for x in self.table.tokens.split(2048)])
+        self.projected_tokens_scale = None
 
     def standardized(self, batch):
         return ((batch.features.float() - self.mean) / self.scale).clamp(-8, 8)
 
     def forward(self, records, batch):
+        if self.table is None:
+            raise ValueError("InteractionScorer requires an aligned InteractionIndex table")
+        if batch.index.size(0) == 0:
+            return batch.features.new_empty((0, batch.index.size(1)), dtype=torch.float32)
         valid = batch.index >= 0
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=records.is_cuda):
-            extra = None
+        amp_dtype = cuda_amp_dtype() if batch.index.is_cuda else torch.bfloat16
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=batch.index.is_cuda):
             cached = not self.training and self.projected_slots is not None
-            if self.table is not None:
-                extra = self.model.alignment(batch, self.table, self.projected_tokens if cached else None)
-            ix = batch.index.clamp_min(0)
+            extra = self.model.alignment(
+                batch, self.table,
+                self.projected_tokens if cached else None,
+                self.projected_tokens_scale if cached else None,
+            )
+            ix = batch.index.clamp_min(0).long()
             slots = self.projected_slots[ix] if cached else records[ix].float()
-            return self.model(batch.query.float(), slots, self.standardized(batch), valid,
-                              evidence=extra, projected=cached)
+            model_fn = self.model
+            if not self.training and self._compile and batch.index.is_cuda:
+                if self._compiled_model is None:
+                    self._compiled_model = torch.compile(self.model)
+                model_fn = self._compiled_model
+            return model_fn(batch.query.float(), slots, self.standardized(batch), valid,
+                            evidence=extra, projected=cached)
 
     def gate_inputs(self, batch, logits):
         """Predict disagreement from the two strongest candidates and the whole decision's uncertainty."""
         p = logits.float().sigmoid()
-        top, ix = p.topk(2, 1)
-        feats = self.standardized(batch).gather(1, ix[..., None].expand(-1, -1, len(self.mean))).flatten(1)
-        first, second = top.unbind(1)
+        n, c = p.shape
+        if n == 0:
+            return logits.new_empty((0, 2 * len(self.mean) + 8), dtype=torch.float32)
+        std = self.standardized(batch)
+        if c >= 2:
+            top, ix = p.topk(2, 1)
+            feats = std.gather(1, ix[..., None].expand(-1, -1, len(self.mean))).flatten(1)
+            first, second = top.unbind(1)
+            is_zero = (ix[:, 0] == 0).float()
+        elif c == 1:
+            first = p[:, 0]
+            second = p.new_zeros(n)
+            f0 = std[:, 0]
+            feats = torch.cat((f0, torch.zeros_like(f0)), 1)
+            is_zero = torch.ones_like(first)
+        else:
+            first = second = is_zero = p.new_zeros(n)
+            feats = p.new_zeros(n, 2 * len(self.mean))
         ambiguity = torch.minimum(p, 1 - p)
+        amb_max = ambiguity.amax(1) if c > 0 else p.new_zeros(n)
         stats = torch.stack((first, second, first - second, p.sum(1), (p >= .5).float().sum(1),
-                             ambiguity.sum(1), ambiguity.amax(1), (ix[:, 0] == 0).float()), 1)
+                             ambiguity.sum(1), amb_max, is_zero), 1)
         return torch.cat((feats, stats), 1)
 
     @torch.no_grad()
     def score(self, records, batch, risk=True):
         self.eval()
-        logits = torch.cat([self(records, batch.select(slice(i, i+512))) for i in range(0, len(batch.index), 512)])
+        if len(batch.index) == 0:
+            empty_p = batch.features.new_empty((0, batch.index.size(1)), dtype=torch.float32)
+            return (empty_p, batch.features.new_empty((0,), dtype=torch.float32)) if risk else (empty_p, None)
+        logits = torch.cat([self(records, batch.select(slice(i, i + 512))) for i in range(0, len(batch.index), 512)])
         return self.decisions(batch, logits, risk)
 
     def decisions(self, batch, logits, risk):
@@ -230,22 +563,46 @@ class InteractionMatcher:
         self.reviewer = reviewer
 
     @classmethod
-    def from_checkpoint(cls, matcher, records, path, cache=None):
+    def from_checkpoint(cls, matcher, records, path, cache=None, *, rows=None, records_sha=None,
+                        scorer_sha=None, allow_new_records=False, quantize=False, compile=False):
         with safe_open(path, framework="pt", device="cpu") as f:
-            aligned = (f.metadata() or {}).get("schema") == SCHEMA
-        return cls.load(InteractionIndex(matcher, records, cache, aligned=aligned), path)
+            meta = f.metadata() or {}
+            schema = meta.get("schema")
+            if schema not in (SCHEMA, SCHEMA_V3):
+                raise ValueError("incompatible interaction checkpoint")
+            query_tokens = int(meta.get("query_tokens", 48))
+            record_tokens = int(meta.get("record_tokens", 48))
+            align_k = int(meta.get("align_k", 8))
+            align_dense_k = int(meta.get("align_dense_k", 6))
+            r = matcher.retriever
+            rec_sha = content_sha256(records_file(records)) if records_sha is None else records_sha
+            wt_sha = getattr(r, "weights_sha", None) or weights_sha256(r.model)
+            expected = _index_key(rec_sha, wt_sha, query_tokens, record_tokens, align_k, align_dense_k)
+            if not _metadata_matches(meta, expected, allow_new_records=allow_new_records):
+                raise ValueError("incompatible interaction checkpoint")
+            scorer = InteractionScorer(table=None, align_k=align_k, align_dense_k=align_dense_k, compile=compile)
+            scorer.load_state_dict({k: f.get_tensor(k) for k in f.keys()})
+        scorer.to(r.device).eval().requires_grad_(False)
+        table = InteractionIndex(
+            matcher, records, cache, scorer=scorer, rows=rows, records_sha=rec_sha,
+            scorer_sha=scorer_sha or sha256(path), quantize=quantize,
+            query_tokens=query_tokens, record_tokens=record_tokens,
+            align_k=align_k, align_dense_k=align_dense_k,
+        )
+        return cls(table, scorer)
 
     @classmethod
-    def load(cls, table, path):
-        aligned = table.key.get("schema") == SCHEMA
-        model = InteractionScorer(table if aligned else None)
+    def load(cls, table, path, *, allow_new_records=False, compile=False):
         with safe_open(path, framework="pt", device="cpu") as f:
-            if f.metadata() != table.key:
+            meta = f.metadata() or {}
+            if not _metadata_matches(meta, table.key, allow_new_records=allow_new_records):
                 raise ValueError("incompatible interaction checkpoint")
+            align_k = int(meta.get("align_k", 8))
+            align_dense_k = int(meta.get("align_dense_k", 6))
+            model = InteractionScorer(table, align_k=align_k, align_dense_k=align_dense_k, compile=compile)
             model.load_state_dict({k: f.get_tensor(k) for k in f.keys()})
-        model.to(table.device).eval()
-        if aligned:
-            model.project_records()
+        model.to(table.device).eval().requires_grad_(False)
+        model.project_records()
         return cls(table, model)
 
     def answers(self, index, probs, threshold=.5):
@@ -255,6 +612,36 @@ class InteractionMatcher:
         for n, x, p in zip(i.tolist(), index[i, j].tolist(), probs[i, j].tolist(), strict=True):
             rows[n].append((ids[x], round(p, 4)))
         return rows
+
+    def review_indices(self, texts, batch, probabilities, hard, count, *, positive_threshold=.5):
+        """Return [(text, [record index])] matching review_items without formatting ROR ID strings."""
+        if not hard:
+            return []
+        m = self.table.m
+        p = probabilities[hard]
+        ids = batch.index[hard]
+        widths = [count] * len(hard) if isinstance(count, int) else list(count)
+        max_w = max(widths, default=0)
+        valid_mask = ids >= 0
+        pos_mask = (p >= positive_threshold) & valid_mask
+        pos_counts = pos_mask.sum(1).tolist()
+        ranked = p.masked_fill(~valid_mask, -1).argsort(dim=1, descending=True, stable=True)
+        chosen = ids.gather(1, ranked[:, :max_w]).tolist() if max_w > 0 else [[] for _ in hard]
+        extra_rows = [k for k, (pc, w) in enumerate(zip(pos_counts, widths, strict=True)) if pc > w]
+        extra_by_row = {}
+        if extra_rows:
+            sub_pos = pos_mask[extra_rows]
+            sub_ids = ids[extra_rows]
+            ri, cj = torch.where(sub_pos)
+            for r_idx, rec_idx in zip(ri.tolist(), sub_ids[ri, cj].tolist(), strict=True):
+                extra_by_row.setdefault(extra_rows[r_idx], []).append(rec_idx)
+        items = []
+        for k, (i, indices, width) in enumerate(zip(hard, chosen, widths, strict=True)):
+            candidates = [j for j in indices[:width] if j >= 0]
+            if k in extra_by_row:
+                candidates = list(dict.fromkeys(candidates + extra_by_row[k]))
+            items.append((texts[i], order(candidates, texts[i], m.seed)))
+        return items
 
     def review_items(self, texts, batch, probabilities, answers, hard, count):
         """Form the same shortlist for training and inference, retaining every predicted positive.
@@ -283,18 +670,126 @@ class InteractionMatcher:
         model = self.table.m.set_model if self.reviewer is None else self.reviewer
         return model.probabilities(items)
 
+    def _predict_indices(self, part_texts, cand_lists, benefit, batch_size, batch_tokens, pretokenized=None):
+        cfg = self.reviewer.cfg
+        cal = cfg.get("calibration", {"a": 1.0, "b": 0.0})
+        orig_t = cfg.get("threshold", benefit.threshold)
+        target_t = benefit.threshold if (cal.get("a") == 1.0 and cal.get("b") == 0.0) else orig_t
+        if target_t != orig_t:
+            cfg["threshold"] = target_t
+        try:
+            return self.reviewer.predict_indices(
+                part_texts, cand_lists, batch_size=batch_size, batch_tokens=batch_tokens,
+                pretokenized=pretokenized,
+            )
+        finally:
+            if target_t != orig_t:
+                cfg["threshold"] = orig_t
 
-    def match(self, texts, pool=None, *, benefit):
+    def _finish_block(self, n_part, review_idx, bypass_answers, part_texts, cand_lists, benefit,
+                      batch_size, batch_tokens, pretokenized=None):
+        if review_idx:
+            reviewed = self._predict_indices(
+                part_texts, cand_lists, benefit, batch_size, batch_tokens, pretokenized=pretokenized
+            )
+        else:
+            reviewed = []
+        if not bypass_answers:
+            return reviewed
+        block_out = [None] * n_part
+        for i, ans in bypass_answers.items():
+            block_out[i] = ans
+        for i, ans in zip(review_idx, reviewed, strict=True):
+            block_out[i] = ans
+        return block_out
+
+    def match(self, texts, pool=None, *, benefit, batch_size=32, batch_tokens=65536, workers=1):
         """Review every distinct string and restore the original input order."""
-        if self.reviewer is None or not self.table.aligned:
+        if self.reviewer is None:
             raise ValueError("the fast matcher needs an aligned scorer and reviewer")
+        if not texts:
+            return []
         strings, at = unique(texts)
+        use_indices = (
+            hasattr(self.reviewer, "predict_indices")
+            and hasattr(self.reviewer, "packer")
+            and hasattr(self.reviewer, "cfg")
+            and getattr(self.reviewer.packer, "ids_list", None) == getattr(self.table.m.retriever, "ids", None)
+        )
+        if workers > 1 and pool is None:
+            blocks = self.table.scored_blocks(strings, pool, self.scorer, workers=workers)
+        else:
+            blocks = self.table.scored_blocks(strings, pool, self.scorer)
+
         out = []
-        for start in range(0, len(strings), 20000):
-            blocks = self.table.scored_blocks(strings[start:start + 20000], pool, self.scorer)
+        if not use_indices:
+            cut = self.reviewer.cfg.get("threshold", benefit.threshold) if hasattr(self.reviewer, "cfg") else benefit.threshold
             for part, batch, p, risk in blocks:
                 widths = benefit.choose(part, batch, p, risk).tolist()
-                answers = self.answers(batch.index, p)
-                scores = self.review(part, batch, p, answers, list(range(len(part))), widths)
-                out.extend([pair for pair in row if pair[1] >= benefit.threshold] for row in scores)
+                bypass_idx = [i for i, w in enumerate(widths) if w == 0]
+                review_idx = [i for i, w in enumerate(widths) if w > 0]
+                answers = self.answers(batch.index, p, threshold=benefit.policy.skip_threshold)
+                if not bypass_idx:
+                    scores = self.review(part, batch, p, answers, review_idx, widths)
+                    del batch, p, risk
+                    out.extend([pair for pair in row if pair[1] >= cut] for row in scores)
+                else:
+                    block_out = [None] * len(part)
+                    for i in bypass_idx:
+                        block_out[i] = answers[i]
+                    if review_idx:
+                        scores = self.review(part, batch, p, answers, review_idx, [widths[i] for i in review_idx])
+                        for i, row in zip(review_idx, scores, strict=True):
+                            block_out[i] = [pair for pair in row if pair[1] >= cut]
+                    del batch, p, risk
+                    out.extend(block_out)
+            return [out[i] for i in at]
+
+        overlap_tok = bool(getattr(self.reviewer, "packed", False))
+        if not overlap_tok:
+            for part, batch, p, risk in blocks:
+                widths = benefit.choose(part, batch, p, risk).tolist()
+                bypass_idx = [i for i, w in enumerate(widths) if w == 0]
+                review_idx = [i for i, w in enumerate(widths) if w > 0]
+                bypass_answers = {}
+                if bypass_idx:
+                    b_ans = self.answers(batch.index[bypass_idx], p[bypass_idx], threshold=benefit.policy.skip_threshold)
+                    bypass_answers = dict(zip(bypass_idx, b_ans, strict=True))
+                items = self.review_indices(part, batch, p, review_idx, [widths[i] for i in review_idx])
+                del batch, p, risk
+                out.extend(self._finish_block(
+                    len(part), review_idx, bypass_answers,
+                    [t for t, _ in items], [c for _, c in items],
+                    benefit, batch_size, batch_tokens,
+                ))
+            return [out[i] for i in at]
+
+        with ThreadPoolExecutor(max_workers=1) as tok_pool:
+            pending = None
+            for part, batch, p, risk in blocks:
+                widths = benefit.choose(part, batch, p, risk).tolist()
+                bypass_idx = [i for i, w in enumerate(widths) if w == 0]
+                review_idx = [i for i, w in enumerate(widths) if w > 0]
+                bypass_answers = {}
+                if bypass_idx:
+                    b_ans = self.answers(batch.index[bypass_idx], p[bypass_idx], threshold=benefit.policy.skip_threshold)
+                    bypass_answers = dict(zip(bypass_idx, b_ans, strict=True))
+                items = self.review_indices(part, batch, p, review_idx, [widths[i] for i in review_idx])
+                del batch, p, risk
+                part_texts = [t for t, _ in items]
+                cand_lists = [c for _, c in items]
+                fut = tok_pool.submit(_tokenize_queries, self.reviewer.packer, part_texts) if review_idx else None
+                if pending is not None:
+                    p_len, p_rev, p_byp, p_texts, p_cands, p_fut = pending
+                    out.extend(self._finish_block(
+                        p_len, p_rev, p_byp, p_texts, p_cands, benefit, batch_size, batch_tokens,
+                        pretokenized=p_fut.result() if p_fut is not None else None,
+                    ))
+                pending = (len(part), review_idx, bypass_answers, part_texts, cand_lists, fut)
+            if pending is not None:
+                p_len, p_rev, p_byp, p_texts, p_cands, p_fut = pending
+                out.extend(self._finish_block(
+                    p_len, p_rev, p_byp, p_texts, p_cands, benefit, batch_size, batch_tokens,
+                    pretokenized=p_fut.result() if p_fut is not None else None,
+                ))
         return [out[i] for i in at]
