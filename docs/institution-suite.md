@@ -1,10 +1,10 @@
-# Fast matcher results on four tests
+# Full and fast matcher results with the same institution holdout
 
-The [evaluation job](https://huggingface.co/jobs/cometadata/6b1e0d4883f78225c4a1fe74) used three models with the same [strict training split](training-5-fast.md#check-the-training-split). The full model reads all candidates. The original fast reviewer and the [final reviewer](institution-replay.md) read the same short lists. The final reviewer trained on difficult examples with seed 1363.
+Both matchers use the same retriever and [strict training split](training-5-fast.md#check-the-training-split). Training excluded all evaluation strings and positive labels for 1,255 institutions. The full matcher (`ror-set-point`) reads every candidate. The fast matcher (`ror-set-point-fast`) ranks the candidates and reviews a short list.
 
-**The final training pass improved precision and reduced recall on all four tests.** The strict full model had the highest precision on each test. On the OpenAlex sample, the final pass prevented 77 incorrect links at a cost of 88 correct links.
+**The full matcher had higher precision on all four tests.** The fast matcher had higher recall on DataCite and the OpenAlex sample. It had lower recall on Affiliations and unseen institutions. See the [speed comparison](inference.md#speed-on-one-h200) for throughput on distinct training strings.
 
-Download the [CSV with all 207 rows](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/resolve/main/evaluation/results.csv) or the [aggregate JSON report](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/resolve/main/evaluation/report.json). The [speed comparison](inference.md#speed-on-one-h200) uses separate training strings. We repeated the unseen test during development. The intervals do not account for those comparisons.
+Download the [aggregate results](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/resolve/main/evaluation/results.csv) from the [evaluation job](https://huggingface.co/jobs/cometadata/6b1e0d4883f78225c4a1fe74). The [main results table](evaluation.md#test-splits) also includes the full matcher with standard weights. Some unseen test strings occurred in its training data.
 
 ## Test results
 
@@ -12,31 +12,40 @@ Exact match requires the entire gold set. Precision, recall and F1 pool links wi
 
 | Test | Model | Rows | Precision | Recall | F1 | Exact match | TP | FP | FN |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Affiliations | Hard 5× | 1,947 | 96.28% | 93.79% | 95.02% | 91.53% | 1,813 | 70 | 120 |
-| | Original 5× | 1,947 | 95.93% | 93.95% | 94.93% | 91.37% | 1,816 | 77 | 117 |
-| | Full | 1,947 | 96.65% | 93.95% | 95.28% | 91.78% | 1,816 | 63 | 117 |
-| DataCite | Hard 5× | 3,000 | 97.50% | 95.47% | 96.47% | 94.00% | 2,884 | 74 | 137 |
-| | Original 5× | 3,000 | 97.47% | 95.66% | 96.56% | 94.17% | 2,890 | 75 | 131 |
-| | Full | 3,000 | 97.81% | 94.77% | 96.27% | 93.50% | 2,863 | 64 | 158 |
-| OpenAlex sample | Hard 5× | 40,000 | 95.80% | 93.88% | 94.83% | 91.13% | 39,291 | 1,722 | 2,563 |
-| | Original 5× | 40,000 | 95.63% | 94.09% | 94.85% | 91.17% | 39,379 | 1,799 | 2,475 |
-| | Full | 40,000 | 96.12% | 93.71% | 94.90% | 91.17% | 39,220 | 1,583 | 2,634 |
-| Unseen institutions | Hard 5× | 1,957 | 94.63% | 87.37% | 90.85% | 84.31% | 2,289 | 130 | 331 |
-| | Original 5× | 1,957 | 94.22% | 87.75% | 90.87% | 84.26% | 2,299 | 141 | 321 |
-| | Full | 1,957 | 95.37% | 88.09% | 91.59% | 85.23% | 2,308 | 112 | 312 |
+| Affiliations | ror-set-point | 1,947 | 96.65% | 93.95% | 95.28% | 91.78% | 1,816 | 63 | 117 |
+| | ror-set-point-fast | 1,947 | 96.28% | 93.79% | 95.02% | 91.53% | 1,813 | 70 | 120 |
+| DataCite | ror-set-point | 3,000 | 97.81% | 94.77% | 96.27% | 93.50% | 2,863 | 64 | 158 |
+| | ror-set-point-fast | 3,000 | 97.50% | 95.47% | 96.47% | 94.00% | 2,884 | 74 | 137 |
+| OpenAlex sample | ror-set-point | 40,000 | 96.12% | 93.71% | 94.90% | 91.17% | 39,220 | 1,583 | 2,634 |
+| | ror-set-point-fast | 40,000 | 95.80% | 93.88% | 94.83% | 91.13% | 39,291 | 1,722 | 2,563 |
+| Unseen institutions | ror-set-point | 1,957 | 95.37% | 88.09% | 91.59% | 85.23% | 2,308 | 112 | 312 |
+| | ror-set-point-fast | 1,957 | 94.63% | 87.37% | 90.85% | 84.31% | 2,289 | 130 | 331 |
 
 ### Precision differences
 
-Differences use unrounded scores for the hard-example reviewer minus each reference, in percentage points. We grouped rows that share a correct institution. We also grouped identical normalized strings with empty labels. We drew 5,000 samples of these groups to get paired 95% intervals. The OpenAlex sample has 14,386 groups. Because their sizes differ greatly, the effective count is only about eight. The intervals describe uncertainty for these fixed models. They do not account for repeated evaluations, multiple subgroup comparisons or training variation.
+We subtracted the full matcher's precision from the fast matcher's precision before rounding. The table gives differences and paired 95% intervals in percentage points.
 
-| Test | vs original 5× | 95% interval | vs full model | 95% interval |
+| Test | Fast minus full | 95% interval |
+|---|---:|---:|
+| Affiliations | −0.36 | −1.00 to +0.26 |
+| DataCite | −0.32 | −0.70 to +0.06 |
+| OpenAlex sample | −0.32 | −0.51 to −0.21 |
+| Unseen institutions | −0.75 | −1.74 to +0.54 |
+
+We grouped rows that share a correct institution. We also grouped identical normalized strings with empty labels. We drew 5,000 samples of these groups to estimate the intervals. The OpenAlex sample has 14,386 groups. Because their sizes differ greatly, the effective count is only about eight.
+
+We repeated the unseen test. The intervals describe uncertainty for these fixed models. They do not account for repeated evaluations, multiple subgroup comparisons or training variation.
+
+### Held-out institutions
+
+Of the 1,957 unseen test strings, 1,694 name a held-out institution. These strings have 1,755 links to 637 held-out institutions. Micro recall counts these links. Macro recall averages recall across the 637 institutions. Exact match requires the complete set of links for each of the 1,694 strings.
+
+| Model | Held-out links found | Micro recall | Macro recall | Exact match |
 |---|---:|---:|---:|---:|
-| Affiliations | +0.35 | +0.10 to +0.63 | −0.36 | −1.00 to +0.26 |
-| DataCite | +0.03 | −0.01 to +0.10 | −0.32 | −0.70 to +0.06 |
-| OpenAlex sample | +0.17 | +0.13 to +0.28 | −0.32 | −0.51 to −0.21 |
-| Unseen institutions | +0.40 | +0.20 to +0.67 | −0.75 | −1.74 to +0.54 |
+| ror-set-point | 1,583 | 90.20% | 89.91% | 84.12% |
+| ror-set-point-fast | 1,572 | 89.57% | 88.84% | 83.29% |
 
-## Source and label breakdowns for the hard-example reviewer
+## Fast matcher results by source and label
 
 The three Affiliations sources sum to 1,947. The separate 40,000-row OpenAlex test has two random samples. Each row also carries a confidence level assigned to the reference label.
 
@@ -57,7 +66,7 @@ DataCite direct names match a display name, acronym, alias or label of the sole 
 
 ### Script
 
-The repository classifies a string as non-Latin when fewer than half of its letters are Latin. In Affiliations, 695 of the 749 rows in the OpenAlex non-Latin source pass this rule, and 13 more rows come from the other sources. The DataCite non-Latin group has only 48 rows, so its precision estimate is particularly uncertain.
+The repository classifies a string as non-Latin when fewer than half of its letters are Latin. In Affiliations, 695 of the 749 strings from the OpenAlex non-Latin source meet this rule. Another 13 come from the other two sources. The DataCite non-Latin group has only 48 rows, so its precision estimate is particularly uncertain.
 
 | Test | Script | Rows | Precision | Recall | F1 | Exact match | FP | FN |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -72,20 +81,19 @@ The repository classifies a string as non-Latin when fewer than half of its lett
 
 ### Unseen institutions by source
 
-We removed the unseen split from the original training sets before strict training. Its OpenAlex development rows are separate from the 40,000-row test. On the 1,755 links to 637 held-out institutions, the hard-example reviewer found 1,572, giving 89.57% micro recall and 88.84% macro recall. All three models reproduced the [earlier unseen test results](institution-replay.md#unseen-test).
+This table covers all 1,957 unseen test strings, including 263 with no correct links. The split procedure moved the OpenAlex v1 and v2 rows out of the training pool. The separate OpenAlex test uses the 40,000 rows of `openalex_sample` test.
 
 | Source | Rows | Precision | Recall | F1 | Exact match |
 |---|---:|---:|---:|---:|---:|
 | Crossref | 228 | 98.78% | 91.70% | 95.11% | 93.42% |
 | OpenAlex | 315 | 96.29% | 89.63% | 92.84% | 87.62% |
 | OpenAlex non-Latin | 250 | 95.15% | 87.11% | 90.95% | 86.00% |
-| OpenAlex development v1 | 575 | 94.07% | 88.71% | 91.31% | 80.17% |
-| OpenAlex development v2 | 589 | 92.95% | 83.72% | 88.09% | 82.34% |
-
+| OpenAlex training pool v1 | 575 | 94.07% | 88.71% | 91.31% | 80.17% |
+| OpenAlex training pool v2 | 589 | 92.95% | 83.72% | 88.09% | 82.34% |
 
 ## Reproduction
 
-Use the [validation job](jobs.md#check-the-fast-matcher) for development. The following command runs all four tests on the published models. It checks the training report, model files, registry and split hashes. It stops if the validation counts change.
+Use the [validation job](jobs.md#check-the-fast-matcher) to check the models without running the tests. For a final evaluation, run all four tests with the command below. The job checks the training report, model files, registry and split hashes. It stops if the validation counts change.
 
 ```sh
 jobs/submit.sh institution_eval --flavor h200 --timeout 25m --detach \
@@ -95,4 +103,6 @@ jobs/submit.sh institution_eval --flavor h200 --timeout 25m --detach \
 
 Each model runs once per split. The job writes `report.json`, `results.csv` and one summary per split. It keeps individual answers in memory only. The report omits intersections with fewer than ten rows. An empty rate means its denominator was zero.
 
-The CSV gives percentages for rates and percentage points for differences. A known record has a positive label in either audited training stage of the set model. The known and new groups differ from the list of 1,255 held-out institutions.
+The CSV has one row per matcher for each of 69 groups. The `model` column gives `full` or `fast`. The `model_name` column gives the name in the results table. Rates use percentages. The `fast_vs_full_*` columns on the fast row give paired differences in percentage points. A positive difference means the fast matcher scored higher.
+
+A known record has a positive label in either audited training stage of the set model. The known and new groups differ from the list of 1,255 held-out institutions.
