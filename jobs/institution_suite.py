@@ -7,10 +7,13 @@ from ror_set_point.common.io import read_jsonl
 from ror_set_point.common.records import read_records
 from ror_set_point.common.text import normalize, script
 from ror_set_point.evaluation.score import count, load_known
+from ror_set_point.evaluation.stats import cluster_diagnostics, clusters, held_out_intervals
 
 
 SPLITS = {"affiliations": 1947, "datacite": 3000, "openalex_sample": 40000, UNSEEN: SIZES["test"]}
 SOURCES = {"crossref": 447, "openalex": 751, "openalex_non_latin": 749}
+INTERVAL_PREFIXES = ("all", "source", "script", "sample", "confidence", "name", "cardinality", "familiarity")
+STRING_CI_EFFECTIVE_CLUSTERS = 20
 
 
 def ratio(a, b):
@@ -101,11 +104,20 @@ def evaluate(name, rows, methods, records, held, known, aliases):
         subset = {i: gold[i] for i in indices}
         totals = {k: metrics(subset, pred, known) for k, pred in answers.items()}
         entry = dict(rows=len(indices), metrics=totals)
-        if tag.partition("/")[0] in ("all", "source", "script", "sample", "confidence", "name"):
-            entry["intervals"] = intervals([texts[i] for i in indices], [gold[i][1] for i in indices],
-                                           {k: [pred[i] for i in indices] for k, pred in answers.items()})
+        if tag.partition("/")[0] in INTERVAL_PREFIXES:
+            sub_texts = [texts[i] for i in indices]
+            sub_gold = [gold[i][1] for i in indices]
+            sub_answers = {k: [pred[i] for i in indices] for k, pred in answers.items()}
+            _, effective, _ = cluster_diagnostics(clusters(dict(enumerate(sub_gold)), dict(enumerate(sub_texts))))
+            entry["intervals"] = intervals(sub_texts, sub_gold, sub_answers,
+                                           include_string_ci=effective < STRING_CI_EFFECTIVE_CLUSTERS)
         summaries[tag] = entry
-    return dict(groups=summaries, held_out=held_scores)
+    result = dict(groups=summaries, held_out=held_scores)
+    if name == UNSEEN and held:
+        all_gold = [gold[i][1] for i in range(len(rows))]
+        all_answers = {k: [pred[i] for i in range(len(rows))] for k, pred in answers.items()}
+        result["held_out_intervals"] = held_out_intervals(texts, all_gold, all_answers, held)
+    return result
 
 
 def run(datadir, train, methods, records, held, audit, out):

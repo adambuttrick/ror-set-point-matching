@@ -3,6 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from ror_set_point.evaluation.stats import held_out_metrics as stats_held_out_metrics
+
 
 @pytest.fixture
 def job(monkeypatch):
@@ -12,6 +14,7 @@ def job(monkeypatch):
 
 
 def test_held_out_metrics_include_every_gold_id_for_exact_and_only_group_ids_for_recall(job):
+    assert job.held_out_metrics is stats_held_out_metrics
     records = SimpleNamespace(resolve=lambda x: "a" if x == "old" else x)
     rows = [{"ror_ids": ids} for ids in (["a", "b", "known"], ["old"], ["known"], [])]
     answers = [[("old", .8)], [("a", .9)], [("known", .9)], []]
