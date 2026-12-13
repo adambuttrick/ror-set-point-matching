@@ -54,7 +54,7 @@ jobs/submit.sh institution_eval --flavor h200 --timeout 25m --detach \
     -e RUN=/bucket/runs/fast-check
 ```
 
-The job checks the published weights and audit. It scores all 1,914 unseen validation strings with the strict full model and both reviewers. The counts must match the saved training report. It then times three runs on 20,000 distinct training strings. Read `validation.json` and `report.json` in the output folder. This command does not run the test splits.
+The job checks the published weights and the training audit. It scores the 1,914 strings in the [unseen validation split](institution-replay.md#unseen-validation). The counts must match the saved training report. It then [measures speed](inference.md#speed-on-one-h200) three times on 20,000 distinct training strings. Read `validation.json` and `report.json` in the output folder. This command does not run the test splits.
 
 See [phase 5](training-5-fast.md) to repeat training. Use the [test procedure](institution-suite.md#reproduction) only for a final evaluation.
 
@@ -152,7 +152,7 @@ The step uses the vCPUs of the job's cgroup, not `nproc`. On an h200 job, `nproc
 
 `--attempts N` of `hf jobs run` starts the job again when it fails, up to N times in all. Each attempt continues `OUT`. A timeout ends the job with no other attempt. Thus give a `--timeout` that is longer than the run, and `--attempts 3` for other stops. When the timeout ends a job, give the same command again.
 
-In a test, `pipeline.sh` matched the 40,000 strings of `openalex_sample` test, as a `.txt` file in the bucket. The job ran on 1 × NVIDIA L4 with `--chunk-size 2000` and `--timeout 5m`. The timeout ended the job after 14,000 rows. The same command with `--timeout 30m` continued from row 14,001 and wrote the other 26,000 rows. `OUT` had 40,000 rows, with the line numbers 0 to 39,999 as ids, in order.
+For example, if the job writes 14,000 rows before a timeout, increase `--timeout` and submit the command again. The job continues from row 14,001.
 
 ### Several GPUs
 
@@ -165,9 +165,9 @@ On a machine with several GPUs, `match.sh` uses `jobs/shards.py` to start one pr
 
 `OUT.parts/plan.json` gives the input, its number of rows and the number of parts. When a job ends just after the join, the bucket can keep some files of `OUT.parts`. Parts with no plan are thus removed when a run starts, and `OUT.parts` is removed when `OUT` is complete.
 
-When a process fails, the others go on. The next run with the same number of GPUs continues each part. With another number of GPUs, the step stops: remove `OUT.parts`, or use the first flavor again. When `OUT` exists from a run with one process and is not complete, the step also stops. Continue that run on one GPU.
+If a process fails, the others continue. Resume with the same number of GPUs, including for a job that started on one GPU. To change the number of GPUs, start a new job with a different output path.
 
-On 4 × NVIDIA L4 (`l4x4`), `verify.sh` answered the 40,000 strings of `openalex_sample` test in 199 seconds, with loading. One L4 answers about 66 strings each second. The answers of the parts are the answers of one process, to within the noise of the GPU (see [Check the pipeline](#check-the-pipeline)).
+The full matcher processed 40,000 strings in 199 seconds on four NVIDIA L4 GPUs (`l4x4`), including loading. Scores can vary slightly [across GPUs](#compare-results-across-gpus).
 
 ## Step 4: score
 
@@ -211,7 +211,7 @@ With `SHARDS=N`, `submit.sh` starts N jobs, and gives `-e SHARD=i -e SHARDS=N` t
 | `QUESTION` | `questions/v1.2.txt` of the code | The question |
 | `CONCURRENCY` | 256 | The requests at a time |
 
-Each job writes `OUT/shard-II-of-NN/`: `requests.json` (the counts), `scores.jsonl`, `summary.json` (the speed and the errors) and `logs/`. The job stops when the server does not use the prompt attention of the `startlux-decide` plugin. When pairs have no p after the score step, the job does the step again, up to 3 times. A new job of the same shard continues the same `scores.jsonl`.
+Each job writes its files in `OUT/shard-II-of-NN/`. Read `requests.json` for counts, `scores.jsonl` for scores and `summary.json` for speed and errors. See `logs/` for details. The job stops when the server does not use the prompt attention of the `startlux-decide` plugin. When pairs have no p after the score step, the job does the step again, up to 3 times. A new job of the same shard continues the same `scores.jsonl`.
 
 A job takes about 6 minutes to install vLLM, download the model and start the server. Then it answers 24 pairs each second, with about 514 tokens in each request. One of 24 shards of the teacher pairs (about 157,000 pairs) takes about 1.9 hours and costs about $9.50. One of 8 shards of the calibration pairs (about 77,000 pairs) takes about 1 hour.
 
@@ -224,7 +224,7 @@ jobs/submit.sh verify --flavor h200 --timeout 1h -e RUN=/bucket/runs/verify-h200
     -v hf://adambuttrick/ror-set-point-set-model-mmbert-base-mask:/set_model
 ```
 
-`verify.sh` checks the original full-mode models on the three test splits that their training excluded. It builds the v2.14 records folder, compares it with the dataset and makes the index. For the strict split, use [the fast matcher check](#check-the-fast-matcher).
+`verify.sh` checks the standard full matcher on the three test splits excluded from training. It builds the v2.14 records folder, compares it with the dataset and makes the index. For the strict split, use [the fast matcher check](#check-the-fast-matcher).
 
 1. `match candidates`. The candidate lists are compared with `evaluation/candidates/` of the set model's repository.
 2. `match run`. The answers are compared with `evaluation/predictions/` of that repository.
@@ -232,42 +232,13 @@ jobs/submit.sh verify --flavor h200 --timeout 1h -e RUN=/bucket/runs/verify-h200
 
 `RUN/summary.md` holds the results. Use the check after a change to the code, the image or the versions of the packages.
 
-### Earlier checks of the full matcher
+### Compare results across GPUs
 
-These measurements used an earlier set of weights on 9 November 2026. They describe differences between GPUs. See [evaluation](evaluation.md) for the current scores.
-
-The first run used one H200.
-
-| Test split | Strings | Same candidate list | Same answer | This run and published |
-|---|---:|---:|---:|---|
-| `affiliations` | 1,947 | 100% | 1,947 | 91.5 / 96.8 / 93.2 |
-| `datacite` | 3,000 | 100% | 3,000 | 93.3 / 98.1 / 94.5 |
-| `openalex_sample` | 40,000 | 100% | 40,000 | 90.8 / 96.3 / 93.2 |
-
-The values are exact match / precision / recall, in percent. The candidate lists are equal, in the same order, and the answers are equal.
-
-We then divided each split across four NVIDIA L4 GPUs and compared the results with the published answers.
-
-| Test split | Same candidate set | Same candidate list | Same answer | This run | Only this run right | Only published right |
-|---|---:|---:|---:|---|---:|---:|
-| `affiliations` | 78.2% | 3.3% | 1,931 | 91.5 / 96.8 / 93.4 | 7 | 7 |
-| `datacite` | 78.7% | 4.3% | 2,973 | 93.4 / 98.1 / 94.5 | 11 | 10 |
-| `openalex_sample` | 78.0% | 4.0% | 39,588 | 90.8 / 96.3 / 93.2 | 162 | 153 |
-
-No difference is significant (p ≥ 0.47). The candidate lists differ because the retriever's scores change a little with the GPU, and with the other strings of a batch. Two records with almost the same score can then change places in the top 32. The candidates are put in a random order that depends on the string and on the order of the list ([inference.md](inference.md#match-in-two-steps)). Thus a change of two places gives another order.
-
-The next table shows how often the candidate sets and their order matched on the `affiliations` test.
-
-| Runs | Same candidate set | Same candidate list |
-|---|---:|---:|
-| 1 × L4 and the H200 | 78.2% | 3.2% |
-| 1 × L4 and 4 × L4 | 95.8% | 71.5% |
-
-On `openalex_sample` test, `verify.sh` on 1 × L4 gave the same answer as the H200 for 98.9% of the strings. Use an H200 to get the published candidates again.
+Use an H200 to reproduce the published results. The GPU type and batch size can change the retriever scores slightly. Records with similar scores can then change places near rank 32. This can change the candidate list and the order the set model reads it. Check both candidate lists and final answers when comparing GPUs. See [inference](inference.md#match-in-two-steps) for details.
 
 ## Times and costs
 
-The times of the checks above, on 24 and 25 October and 9 November 2026. The cost is the running time at the price of the flavor (`hf jobs hardware`). Jobs waited about 10 seconds for `cpu-basic` and `h200`. The wait for L4 machines was about 100 seconds.
+Use these figures to estimate the cost of the standard full matcher. They use job times and prices from October and November 2026. Check `hf jobs hardware` for current prices. For the fast matcher, see [speed on one H200](inference.md#speed-on-one-h200).
 
 | Job | Flavor | Running time | Cost |
 |---|---|---:|---:|
@@ -289,7 +260,7 @@ Setup time and scoring speed vary by GPU.
 | Set model | 602 strings each second | 66 strings each second |
 | Cost of the set model for 1 million strings | $2.31 | $3.37 |
 
-The H200 is the fastest, and the cheapest for each string. A flavor with several H200s costs the same for each GPU, and has the same vCPUs for each GPU. Thus it should divide the time by the number of GPUs at the same cost (not measured). For a few thousand strings, `l4x1` is cheaper, because each job pays for its setup and loading.
+In these measurements, the H200 had the lowest cost per string for large files. For a few thousand strings, setup and loading can make `l4x1` cheaper for the full matcher.
 
 ## Watch the jobs
 

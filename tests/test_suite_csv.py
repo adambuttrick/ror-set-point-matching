@@ -27,7 +27,7 @@ def suite(monkeypatch):
     overall["intervals"] = intervals(texts, targets, answers, resamples=100)
     overall["metrics"]["hard"]["ignored"] = "private"
     held = {k: dict(rows=1, records=1, exact_hits=v, tp=v, gold=1, exact_match=v,
-                    micro_recall=v, macro_recall=v) for k, v in dict(hard=0, control=1, baseline=0).items()}
+                    micro_recall=v, macro_recall=v) for k, v in dict(hard=0, control=0, baseline=1).items()}
     split = dict(known_records=2, groups={"all": overall, "cardinality/nil": group([2])}, held_out=held)
     report = dict(validation={"private": texts}, splits={"datacite": split,
                                                         "affiliations_unseen_institutions": split})
@@ -37,47 +37,47 @@ def suite(monkeypatch):
 def test_export_aggregates_only_and_preserves_denominators(suite, tmp_path):
     export, report = suite
     path = tmp_path / "suite.csv"
-    assert export(report, path) == 12
+    assert export(report, path) == 8
     content = path.read_bytes()
-    assert content.startswith(codecs.BOM_UTF8) and content.count(b"\r\n") == 13
+    assert content.startswith(codecs.BOM_UTF8) and content.count(b"\r\n") == 9
     assert all(x not in content for x in (b"private", b"known-id", b"new-id", b"other-id"))
     with path.open(encoding="utf-8-sig", newline="") as f:
         rows = {(r["split"], r["tag"], r["model"]): r for r in csv.DictReader(f)}
-    assert len(rows) == 12
-    hard = rows["datacite", "all", "hard"]
-    assert hard["model_name"] == "Hard-example reviewer (5×)"
-    assert [int(hard[k]) for k in ("rows", "exact_hits", "gold", "named", "tp", "fp", "fn")] == [3, 2, 2, 1, 1, 0, 1]
-    assert float(hard["exact_pct"]) == pytest.approx(200 / 3)
-    assert float(hard["f1_pct"]) == pytest.approx(200 / 3)
-    assert float(hard["precision_pct"]) == 100 and float(hard["recall_pct"]) == 50
-    assert hard["known_records"] == "2" and hard["known_gold"] == hard["new_gold"] == "1"
-    assert float(hard["known_f1_pct"]) == 100 and float(hard["new_recall_pct"]) == 0
-    assert hard["new_precision_pct"] == "" and hard["new_fn"] == "1"
-    assert hard["held_out_gold"] == ""
+    assert len(rows) == 8
+    fast = rows["datacite", "all", "fast"]
+    assert {(r["model"], r["model_name"]) for r in rows.values()} == {
+        ("fast", "ror-set-point-fast"), ("full", "ror-set-point")}
+    assert all(x not in content for x in (b"control", b"hard", b"baseline"))
+    assert [int(fast[k]) for k in ("rows", "exact_hits", "gold", "named", "tp", "fp", "fn")] == [3, 2, 2, 1, 1, 0, 1]
+    assert float(fast["exact_pct"]) == pytest.approx(200 / 3)
+    assert float(fast["f1_pct"]) == pytest.approx(200 / 3)
+    assert float(fast["precision_pct"]) == 100 and float(fast["recall_pct"]) == 50
+    assert fast["known_records"] == "2" and fast["known_gold"] == fast["new_gold"] == "1"
+    assert float(fast["known_f1_pct"]) == 100 and float(fast["new_recall_pct"]) == 0
+    assert fast["new_precision_pct"] == "" and fast["new_fn"] == "1"
+    assert fast["held_out_gold"] == ""
     unseen = "affiliations_unseen_institutions"
-    assert rows[unseen, "all", "hard"]["held_out_tp"] == "0"
-    assert float(rows[unseen, "all", "control"]["held_out_macro_recall_pct"]) == 100
-    nil = rows[unseen, "cardinality/nil", "hard"]
+    assert rows[unseen, "all", "fast"]["held_out_tp"] == "0"
+    assert float(rows[unseen, "all", "full"]["held_out_macro_recall_pct"]) == 100
+    nil = rows[unseen, "cardinality/nil", "fast"]
     assert nil["nil"] == "1" and nil["nil_answered"] == "0" and float(nil["nil_rate_pct"]) == 0
     assert nil["held_out_gold"] == nil["recall_pct"] == nil["f1_pct"] == ""
 
 
-def test_paired_intervals_use_points_and_are_only_on_hard_rows(suite, tmp_path):
+def test_paired_intervals_use_points_and_are_only_on_fast_rows(suite, tmp_path):
     export, report = suite
     path = tmp_path / "suite.csv"
     export(report, path)
     with path.open(encoding="utf-8-sig", newline="") as f:
         rows = {(r["tag"], r["model"]): r for r in csv.DictReader(f) if r["split"] == "datacite"}
-    hard = rows["all", "hard"]
+    fast = rows["all", "fast"]
     ci = report["splits"]["datacite"]["groups"]["all"]["intervals"]
-    assert float(hard["hard_vs_control_recall_delta_pp"]) == -50
-    assert float(hard["hard_vs_baseline_precision_delta_pp"]) == pytest.approx(200 / 3)
-    assert float(hard["hard_exact_ci95_low_pct"]) == pytest.approx(100 * ci["hard"]["exact"][0])
-    for name in ("hard_vs_control", "hard_vs_baseline"):
-        assert float(hard[name + "_f1_ci95_high_pp"]) == pytest.approx(100 * ci[name]["f1"][1])
-    assert int(hard["hard_precision_dropped_draws"]) == ci["dropped"]["hard"]["precision"]
-    assert rows["all", "control"]["hard_vs_control_recall_delta_pp"] == ""
-    assert rows["all", "baseline"]["hard_exact_ci95_low_pct"] == ""
-    nil = rows["cardinality/nil", "hard"]
-    assert nil["hard_vs_control_recall_delta_pp"] == nil["hard_vs_baseline_exact_ci95_high_pp"] == ""
-    assert float(nil["hard_vs_baseline_exact_delta_pp"]) == 100
+    assert float(fast["fast_vs_full_precision_delta_pp"]) == pytest.approx(200 / 3)
+    assert float(fast["fast_exact_ci95_low_pct"]) == pytest.approx(100 * ci["hard"]["exact"][0])
+    assert float(fast["fast_vs_full_f1_ci95_high_pp"]) == pytest.approx(100 * ci["hard_vs_baseline"]["f1"][1])
+    assert int(fast["fast_precision_dropped_draws"]) == ci["dropped"]["hard"]["precision"]
+    assert rows["all", "full"]["fast_vs_full_recall_delta_pp"] == ""
+    assert rows["all", "full"]["fast_exact_ci95_low_pct"] == ""
+    nil = rows["cardinality/nil", "fast"]
+    assert nil["fast_vs_full_recall_delta_pp"] == nil["fast_vs_full_exact_ci95_high_pp"] == ""
+    assert float(nil["fast_vs_full_exact_delta_pp"]) == 100

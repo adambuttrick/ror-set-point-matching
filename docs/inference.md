@@ -4,19 +4,19 @@ This document tells how to match affiliation strings to ROR records with the tra
 
 | Module | Content |
 |---|---|
-| `lexical.py` | The lexical index: records whose names or acronyms occur in the string |
-| `retriever.py` | The retriever: the records with the highest dot product. It also has a command line for search, and for the record vectors alone |
-| `set_model.py` | The set model: the probability of each candidate |
+| `lexical.py` | Finds records whose names or acronyms occur in the string |
+| `retriever.py` | Finds records with the highest dot product. Use its command line to search or to build record vectors |
+| `set_model.py` | Estimates the probability of a match for each candidate |
 | `match.py` | The full matcher and the command line for both matchers |
 | `fast.py` | The fast matcher and the checks for its model files |
-| `interaction.py` | The first scorer. It ranks candidates with the vectors from the retriever |
+| `interaction.py` | The scorer that ranks candidates with vectors from the retriever |
 | `reviewer.py` | The set model that scores a short list |
 | `benefit.py` | The rule that selects four or eight candidates |
 | `bench.py` | Measures the speed of the set model, and compares its scores with the padded way |
 
 ## Fast matcher
 
-Use the [fast model](https://huggingface.co/adambuttrick/ror-set-point-matching-fast) for large files on a GPU. Install the `gpu` extra on Linux with CUDA. Put one affiliation per line in `strings.txt`.
+Use [ror-set-point-fast](https://huggingface.co/adambuttrick/ror-set-point-matching-fast) for large files on a GPU. Install the `gpu` extra on Linux with CUDA. Put one affiliation per line in `strings.txt`.
 
 ```sh
 uv run hf download adambuttrick/ror-set-point-matching-train-validation-test --repo-type dataset \
@@ -29,9 +29,9 @@ uv run python -m ror_set_point.inference.match run --fast fast \
 
 Keep all the model files in the same folder structure. The loader checks their SHA-256 hashes and the exact ROR v2.14 registry file. Use the dataset's `train.jsonl` in `data/ror_records`. A new export or a compressed copy has a different hash.
 
-The fast matcher uses a separate retriever and set model from the strict training run. It builds the record index in memory at startup. The scorer reuses the query vectors from retrieval and compares individual tokens in each string and record.
+The fast matcher uses the retriever and set model from the strict institution split. It builds the record index in memory at startup. The scorer reuses the query vectors from retrieval and compares individual tokens in each string and record.
 
-The reviewer reads the string with four candidates if the second score is below 0.1. Otherwise, it reads eight. The list also includes each remaining candidate with a first score of at least 0.5. The reviewer returns each record with a final score of at least 0.4377.
+The matcher selects the top four candidates if the second-highest score is below 0.1. Otherwise, it selects the top eight. It adds any other candidate with a score of at least 0.5. It shuffles this list before the reviewer reads it with the string. The reviewer returns each record with a final score of at least 0.4377.
 
 The output has the same fields as the full matcher. Here `p` contains scores from the reviewer. Do not use these values as calibrated probabilities. An empty list means no candidate passed the cutoff.
 
@@ -63,7 +63,7 @@ The standard full models below trained on some unseen test strings. Use only the
 
 ## What you need
 
-The following steps use the original full matcher.
+The following steps use the standard weights for `ror-set-point`.
 
 | Item | Source |
 |---|---|
@@ -151,18 +151,18 @@ You can also call each component separately.
 
 ### Speed on one H200
 
-Each job timed three runs on 20,000 distinct training strings. The table gives the median number of strings per second. The runs include lexical search, retrieval, scoring and JSON output in memory. They exclude startup, indexing and disk access.
+Both matchers used the same strict retriever, one H200 and 21 lexical workers. Each measurement used 20,000 distinct training strings. The table gives the median rate in strings per second for three runs after warmup.
 
-| Run | Strict full model | Fast matcher | Speedup |
+| Measurement | ror-set-point | ror-set-point-fast | Speedup |
 |---|---:|---:|---:|
-| [Original comparison](institution-replay.md#timing-in-the-test-job) | 623 | 3,139 | 5.03× |
-| [Release check](https://huggingface.co/jobs/cometadata/6b1e14f3cc12545d656624c2) | 640 | 3,257 | 5.09× |
+| [Validation job](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/blob/main/evaluation/validation-check.json) | 640 | 3,257 | 5.09× |
+| [Test job](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/blob/main/evaluation/timing.json) | 623 | 3,139 | 5.03× |
 
-Both jobs used 21 lexical workers and one H200. Each comparison uses the original full scoring procedure and the same strict weights for retrieval. Speed depends on string length, hardware and the number of candidates. See [Jobs](jobs.md#check-the-fast-matcher) to repeat the measurement.
+The times include lexical search, retrieval, scoring and JSON output in memory. They exclude startup, indexing and disk access. Speed depends on string length, hardware and the number of candidates. Use the [validation job](jobs.md#check-the-fast-matcher) to repeat the measurement without running the tests.
 
 The fast matcher keeps token vectors for 143,284 records on the GPU. Loading can require more than 24 GB of GPU memory. We tested the fast model on an H200. The memory figures below apply only to the full matcher.
 
-### Earlier measurements of the full matcher
+### Full matcher on CPU and GPU
 
 These measurements used the retriever and set model available on 9 November 2026.
 
@@ -201,7 +201,7 @@ At 618 strings each second, 100 million distinct strings take about 45 hours on 
 
 The answers do not depend on the chunks, to within the noise of the GPU. On `openalex_sample` test, chunks of 7,000 rows and one chunk gave the same `ror_ids` for all 40,000 strings. The exact match, precision and recall were the same (90.8 / 96.3 / 93.2), and two values of `p` differed by 0.0001. On the 400,741 strings, chunks of 50,000 rows and one chunk gave the same `ror_ids` for each string. Only 20 values of `p` differed, by 0.0001. Two runs with the same chunks can also differ in this way, because the GPU does not always add numbers in the same order.
 
-With chunks of 7,000 rows, `--resume` after a cut in the middle of a row gave the same file as a run that did not stop. After `kill -9` in the third chunk, `--resume` gave the same `ror_ids` for each row. One value of `p`, in a row from before the stop, differed by 0.0001, as between any two runs. An input with each of the 40,000 strings two times took 68 seconds for its chunk, against 70 seconds for each string one time. The set model did 40,000 strings, and each copy got the answer of the first row with its string.
+The full matcher processes each distinct string once per chunk. If a string occurs several times, the matcher copies the answer to each occurrence. Larger chunks can save time if the input contains many repeated strings.
 
 ### The lexical index
 
@@ -221,11 +221,11 @@ The scores of the other variants are below the cut of 0.5. The index filters the
 
 The screen leaves out only variants below the cut. Thus the screen does not change the results. A check used the 3,861 strings of the `affiliations` and `affiliations_unseen_institutions` validation splits. For each string, the lexical top 100 (records and scores) was the same with and without the screen.
 
-The table gives the speed for the 46,904 strings, in strings each second. The CPU is that of an H200 job: 23 vCPU of an Intel Xeon Platinum 8581C.
+The table gives the speed for the 46,904 strings, in strings each second. The H200 job used 23 vCPUs on an Intel Xeon Platinum 8581C.
 
 | Way | One process | `--workers 16` | `--workers 22` |
 |---|---:|---:|---:|
-| Without the screen: the index scores every variant that has a token of the window | 20 | 221 | 287 |
+| Without the screen, the index scores every variant that shares a token with the window | 20 | 221 | 287 |
 | With the screen | 1,014 | 12,195 | 16,109 |
 
 `--workers` gives parts of 256 strings to forked processes (not on Windows). The answers do not depend on the number of processes.
@@ -246,7 +246,7 @@ The speed on 1 × NVIDIA H200, for the 40,000 strings of `openalex_sample` test 
 
 | Way | Strings each second | TFLOP/s | Share of the peak |
 |---|---:|---:|---:|
-| Padded batches of 32 strings: fp32 weights, bf16 autocast, SDPA attention (`bench --reference`) | 132 | 54 | 5.5% |
+| Padded batches of 32 strings with fp32 weights, bf16 autocast, SDPA attention (`bench --reference`) | 132 | 54 | 5.5% |
 | Packed, bf16 | 663 | 272 | 27% |
 | Packed, bf16, torch.compile (the default) | 741 | 304 | 31% |
 
@@ -260,16 +260,7 @@ Batch sizes of 32,768 to 262,144 tokens change the packed speed by less than 3%.
 
 In the packed way, the matrix products take 37% of the GPU time, at about 720 TFLOP/s. Attention takes 33%. The global layers run near the limit of flash-attention 2, and the window layers are less efficient. Norms, the rotary embedding and the other element-wise work take 30%, near the limit of the GPU memory bandwidth.
 
-The packed way gives the same answers as the padded way, to within the noise of bf16. The scores differ by 0.026 on average (the padded way gives the head's output in bf16). On `openalex_sample` test, 75 of the 40,000 answers change. The table compares both methods with the same published candidates and gold links.
-
-| Test split | Strings | Padded | Packed (published) | Only padded right | Only packed right |
-|---|---:|---|---|---:|---:|
-| `affiliations` | 1,947 | 91.4 / 96.8 / 93.2 | 91.5 / 96.8 / 93.2 | 0 | 3 |
-| `affiliations_unseen_institutions` | 1,957 | 84.9 / 95.7 / 88.0 | 85.0 / 95.8 / 88.0 | 3 | 5 |
-| `datacite` | 3,000 | 93.3 / 98.1 / 94.5 | 93.3 / 98.1 / 94.5 | 1 | 1 |
-| `openalex_sample` | 40,000 | 90.8 / 96.3 / 93.2 | 90.8 / 96.3 / 93.2 | 29 | 27 |
-
-The values are exact match / precision / recall, in percent. No difference is significant (exact McNemar test, p ≥ 0.25).
+Packed and padded batches can give slightly different scores in bf16. A small change near the cutoff can change the answer. See [evaluation](evaluation.md) for the scores of the released models.
 
 Run the benchmark to compare speed and scores with padded batches.
 
@@ -280,9 +271,9 @@ uv run python -m ror_set_point.inference.bench --set-model adambuttrick/ror-set-
 
 `--input` holds candidate rows (`match candidates`, or `evaluation/candidates/<set>.jsonl.gz` of the set model's repository).
 
-The retriever's scores in fp32 and in fp16 differ by 0.0005 on average, and by 0.004 at most. Thus records near rank 32 can change places: the top 32 differ for 22% of the strings of `affiliations` validation. But recall does not change: the fp16 search and an fp32 search both hold 98.7% of gold links in the top 32. On the first 60 strings of `affiliations` validation, `match run` gave the published answer for 58 strings. In the other 2, a candidate with p = 0.55 in the published answers was below 0.5.
+The retriever can change the order of records near rank 32 when you switch between fp16 and fp32. On Affiliations validation, both formats retained 98.7% of correct links in the top 32.
 
 ## Notes
 
 - transformers can show a warning about an "incorrect regex pattern" when it loads the set model's tokenizer. Ignore it. The saved tokenizer gives the same tokens as the tokenizer of mmBERT-base (checked on 3,861 strings and 20,000 record texts). Do not set `fix_mistral_regex=True`, because that can change the tokens.
-- The full-mode model has results for Affiliations, DataCite and the OpenAlex sample. Use [the strict evaluation](institution-suite.md) for unseen institutions. The fast model repository contains [aggregate results](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/tree/main/evaluation).
+- The full-mode model has results for Affiliations, DataCite and the OpenAlex sample. Use [the strict evaluation](institution-suite.md) for unseen institutions. Download the [aggregate results](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/resolve/main/evaluation/results.csv) for scores by source and script.

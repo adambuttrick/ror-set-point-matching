@@ -2,21 +2,21 @@
 
 We used the human labels in the strict training split. We trained five matchers. Each scored strings that the other four used for training. We also kept all the correct institutions of those strings out of its positive training labels.
 
-We call a string difficult if the predicted set of records differs from the human labels. The [final training pass](training-5-fast.md) uses only examples where the reviewer can learn from the error.
+We call a string difficult if the predicted set of records differs from the human labels. The [final training pass](training-5-fast.md) combines ordinary examples with difficult ones where the reviewer can learn from the error.
 
 ## Counts
 
 At a cutoff of 0.4377, the matchers gave an incorrect set on **2,296 of 16,260 rows** (14.12%). These rows contain 2,273 distinct normalized strings and 1,733 correct institutions. For 363 rows, the correct answer was empty.
 
-| Where an error occurred | Rows | Incorrect links | Rows for the next training run |
+| Where an error occurred | Rows | Incorrect links | Training data |
 |---|---:|---:|---:|
-| Correct record never retrieved | 159 | 173 missing | Keep separate for retriever work |
+| Correct record never retrieved | 159 | 173 missing | 159 for retrieval |
 | Correct record retrieved but dropped from shortlist | 316 | 331 missing | 283 for ranking |
 | Reviewer rejected a correct record or accepted an incorrect one | 1,991 | 1,192 missed, 1,108 added | 1,879 for review |
 
 A row can have more than one error. On 106 rows, only retrieval failed. We excluded 33 ranking examples reserved for the model that predicts disagreement. We also excluded 106 reviewer rows with only masked errors and six with conflicting labels.
 
-The two training files share 99 examples. Together they contain 2,063 distinct strings and 2,050 normalized strings. In 920 reviewer examples, a correct candidate scored at most 0.1 or an incorrect candidate scored at least 0.9.
+The ranking and reviewer files share 99 examples. Together they contain 2,063 distinct strings and 2,050 normalized strings. In 920 reviewer examples, a correct candidate scored at most 0.1 or an incorrect candidate scored at least 0.9.
 
 ## How to keep institutions separate
 
@@ -37,7 +37,7 @@ Download the [dataset](https://huggingface.co/datasets/adambuttrick/ror-set-poin
 | `all.jsonl.gz` | `institution_all` | 16,260 | All eligible training rows with candidates, scores and errors |
 | `hard.jsonl.gz` | `institution_hard` | 2,296 | All rows with an incorrect answer |
 | `retrieval.jsonl.gz` | `institution_retrieval` | 159 | Rows with a correct record missing from the initial candidates |
-| `ranking.jsonl.gz` | `institution_ranking` | 283 | Rows for training the first scorer |
+| `ranking.jsonl.gz` | `institution_ranking` | 283 | Rows for training the candidate scorer |
 | `reviewer.jsonl.gz` | `institution_reviewer` | 1,879 | Difficult rows for the reviewer |
 
 The key `k` matches `id` in `affiliations_unseen_institutions` train. The field `fold` identifies the matcher that scored the row. The last two files also give the string `s`, candidates `c`, targets `y`, mask `m`, complete labels `gold` and requested `width`. Ignore candidates where `m` is zero.
@@ -83,4 +83,4 @@ jobs/submit.sh strict_accelerated --flavor cpu-upgrade --timeout 30m \
 
 The job checks that each eligible training key occurs once. It checks the exclusions, retriever, candidates, scores and labels for each fold. It prints the SHA-256 hash of the new manifest. Add `-e MINED=/bucket/runs/merged -e MINED_SHA=<hash>` to the [final training job](training-5-fast.md#repeat-the-final-training-pass).
 
-The original manifest also contains a comparison with an earlier experiment. The merge job omits that comparison. With the original fold outputs, all five data files have the original hashes.
+Use the new manifest hash even if all five data files match the published files. The manifest can contain different metadata.
