@@ -409,10 +409,6 @@ class InteractionIndex:
         if not texts:
             return
         scorer.eval()
-        if pool is None and workers > 1 and len(texts) > 128 and hasattr(self.m.lexical, "pool"):
-            with self.m.lexical.pool(workers) as owned_pool:
-                yield from self.scored_blocks(texts, owned_pool, scorer, workers=1, risk=risk)
-            return
         if self._use_gpu_lexical():
             screener = self.m.lexical.gpu_screener(self.device)
             tok_iter = None
@@ -426,6 +422,10 @@ class InteractionIndex:
                     block, pool, None, scorer, None, risk=risk,
                     tok_iter=tok_iter, gpu_screener=screener,
                 )
+            return
+        if pool is None and workers > 1 and len(texts) > 128 and hasattr(self.m.lexical, "pool"):
+            with self.m.lexical.pool(workers) as owned_pool:
+                yield from self.scored_blocks(texts, owned_pool, scorer, workers=1, risk=risk)
             return
         if pool is not None:
             if self.shared_order:
@@ -933,16 +933,23 @@ class InteractionMatcher:
         if not texts:
             return []
         strings, at = unique(texts)
+        if (pool is None
+                and workers > 1
+                and len(strings) > 128
+                and not self.table._use_gpu_lexical()
+                and hasattr(self.table.m.lexical, "pool")):
+            with self.table.m.lexical.pool(workers) as owned_pool:
+                return self.match(
+                    texts, pool=owned_pool, benefit=benefit,
+                    batch_size=batch_size, batch_tokens=batch_tokens, workers=1,
+                )
         use_indices = (
             hasattr(self.reviewer, "predict_indices")
             and hasattr(self.reviewer, "packer")
             and hasattr(self.reviewer, "cfg")
             and getattr(self.reviewer.packer, "ids_list", None) == getattr(self.table.m.retriever, "ids", None)
         )
-        if workers > 1 and pool is None:
-            blocks = self.table.scored_blocks(strings, pool, self.scorer, workers=workers)
-        else:
-            blocks = self.table.scored_blocks(strings, pool, self.scorer)
+        blocks = self.table.scored_blocks(strings, pool, self.scorer)
 
         out = []
         if not use_indices:
