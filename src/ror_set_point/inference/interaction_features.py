@@ -1,5 +1,7 @@
 """Summarize query and candidate token matches for a learned set scorer."""
 
+import os
+
 import torch
 
 F_POOLED = 0
@@ -122,3 +124,63 @@ def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf,
         (qw * (~qhit & (shared > 0))).sum(-1) / qi,
     ])
     return torch.stack(features, dim=-1).masked_fill_(~valid.unsqueeze(-1), 0.)
+
+
+_COMPILED_INTERACTION_FEATURES = None
+_COMPILE_FAILED = False
+
+
+def _get_compiled_interaction_features():
+    global _COMPILED_INTERACTION_FEATURES, _COMPILE_FAILED
+    if _COMPILE_FAILED:
+        return None
+    if _COMPILED_INTERACTION_FEATURES is None:
+        try:
+            _COMPILED_INTERACTION_FEATURES = torch.compile(interaction_features, dynamic=True)
+        except Exception:
+            _COMPILE_FAILED = True
+            return None
+    return _COMPILED_INTERACTION_FEATURES
+
+
+def _can_compile_features(qvec, b, c, compile_enabled):
+    return (
+        compile_enabled
+        and qvec.is_cuda
+        and b >= 64
+        and c > 0
+        and not torch.is_grad_enabled()
+        and os.environ.get("ROR_COMPILE_FEATURES", "1") != "0"
+    )
+
+
+def compiled_interaction_features(
+    qvec,
+    qids,
+    rvec,
+    rids,
+    index,
+    scores,
+    ranks,
+    lex,
+    idf,
+    *,
+    rvec_scale=None,
+    compile_enabled=True,
+):
+    """Run interaction_features through a lazily cached torch.compile handle on large CUDA batches."""
+    global _COMPILED_INTERACTION_FEATURES, _COMPILE_FAILED
+    b, c = index.shape
+    if _can_compile_features(qvec, b, c, compile_enabled):
+        fn = _get_compiled_interaction_features()
+        if fn is not None:
+            try:
+                return fn(qvec, qids, rvec, rids, index, scores, ranks, lex, idf, rvec_scale=rvec_scale)
+            except Exception:
+                out = interaction_features(
+                    qvec, qids, rvec, rids, index, scores, ranks, lex, idf, rvec_scale=rvec_scale
+                )
+                _COMPILE_FAILED = True
+                _COMPILED_INTERACTION_FEATURES = None
+                return out
+    return interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf, rvec_scale=rvec_scale)
