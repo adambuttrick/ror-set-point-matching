@@ -1,11 +1,12 @@
-"""Run match on several GPUs: one process for each GPU, each on a part of the input.
+"""Run match on one or more GPUs, with one or more processes per GPU, each on a part of the input.
 
     python jobs/shards.py --gpus 8 --input strings.jsonl --out answers.jsonl --work /tmp/work -- run --records ...
 
-By default (--partition hash), rows are streamed in a single pass and routed by crc32(text) % --gpus so identical
-strings stay on one GPU and share its deduplication cache, while OUT.parts/order.bin restores exact input row order on
-join. --partition contiguous splits consecutive rows (byte-balanced on line boundaries for uncompressed JSONL). Process
-i runs `python -m ror_set_point.inference.match MODE --input part-i --out OUT.parts/part-i.jsonl --resume ...` with
+By default (--partition hash), rows are streamed in a single pass and routed by crc32(text) % total_parts (where
+total_parts = --gpus * --procs-per-gpu) so identical strings stay on one worker and share its deduplication cache,
+while OUT.parts/order.bin restores exact input row order on join. --partition contiguous splits consecutive rows
+(byte-balanced on line boundaries for uncompressed JSONL). Process i runs
+`python -m ror_set_point.inference.match MODE --input part-i --out OUT.parts/part-i.jsonl --resume ...` with
 CUDA_VISIBLE_DEVICES honoring any existing device mask. When all parts are complete, they are joined into --out in input
 order and OUT.parts is removed.
 """
@@ -253,6 +254,8 @@ def relay(proc, tag):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--gpus", type=int, required=True)
+    ap.add_argument("--procs-per-gpu", type=int, default=1,
+                    help="worker processes to run on each GPU")
     ap.add_argument("--input", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--work", required=True, help="a local folder for the parts of the input")
@@ -266,9 +269,13 @@ def main(argv=None):
     fields.add_argument("--text-field", default="text")
     fields.add_argument("--id-field", default="id")
     f, _ = fields.parse_known_args(args)
+    if a.procs_per_gpu < 1:
+        raise SystemExit(f"--procs-per-gpu must be at least 1 (got {a.procs_per_gpu})")
     if a.out.endswith(".gz"):
         raise SystemExit("--out must not be gzip (the parts use --resume)")
-    devices = gpu_devices(a.gpus)
+    base_devices = gpu_devices(a.gpus)
+    total_parts = a.gpus * a.procs_per_gpu
+    devices = [base_devices[i // a.procs_per_gpu] for i in range(total_parts)]
 
     parts_dir = a.out + ".parts"
     if os.path.exists(a.out):
@@ -294,25 +301,30 @@ def main(argv=None):
         with open(plan_path, encoding="utf-8") as fp:
             existing_plan = json.load(fp)
         if (existing_plan.get("input") != abs_input
-                or existing_plan.get("parts") != a.gpus
-                or existing_plan.get("partition", "contiguous") != a.partition):
-            raise SystemExit(f"{parts_dir} was made for another input, partition mode, or number of parts: remove it, "
-                             f"or use the same --gpus and --partition")
+                or existing_plan.get("parts") != total_parts
+                or existing_plan.get("partition", "contiguous") != a.partition
+                or existing_plan.get("procs_per_gpu", 1) != a.procs_per_gpu):
+            raise SystemExit(
+                f"{parts_dir} was made for another input, partition mode, or number of parts: remove it, "
+                f"or use the same --gpus, --procs-per-gpu and --partition"
+            )
     else:
         _clear_dir(parts_dir)
 
-    inputs = [os.path.join(a.work, f"part-{i:02d}.jsonl") for i in range(a.gpus)]
-    if _can_reuse_work(existing_plan, work_plan_path, inputs, order_path, a.gpus, a.partition,
+    inputs = [os.path.join(a.work, f"part-{i:02d}.jsonl") for i in range(total_parts)]
+    if _can_reuse_work(existing_plan, work_plan_path, inputs, order_path, total_parts, a.partition,
                        f.text_field, f.id_field):
         n = existing_plan["rows"]
         part_counts = existing_plan["part_rows"]
     else:
         os.makedirs(a.work, exist_ok=True)
         if a.partition == "hash":
-            inputs, n, part_counts = cut_hash(a.input, a.gpus, a.work, order_path, f.text_field, f.id_field)
+            inputs, n, part_counts = cut_hash(a.input, total_parts, a.work, order_path, f.text_field, f.id_field)
         else:
             legacy = existing_plan is not None and "part_rows" not in existing_plan
-            inputs, n, part_counts = cut_contiguous(a.input, a.gpus, a.work, f.text_field, f.id_field, legacy=legacy)
+            inputs, n, part_counts = cut_contiguous(
+                a.input, total_parts, a.work, f.text_field, f.id_field, legacy=legacy
+            )
         if existing_plan is not None:
             if (existing_plan.get("rows") != n
                     or ("part_rows" in existing_plan and existing_plan["part_rows"] != part_counts)):
@@ -325,14 +337,17 @@ def main(argv=None):
             print(f"{a.out}: 0 rows", file=sys.stderr)
             return
         want = {
-            "input": abs_input, "rows": n, "parts": a.gpus, "partition": a.partition,
+            "input": abs_input, "rows": n, "parts": total_parts, "partition": a.partition,
             "part_rows": part_counts, "text_field": f.text_field, "id_field": f.id_field,
         }
+        if a.procs_per_gpu > 1:
+            want["gpus"] = a.gpus
+            want["procs_per_gpu"] = a.procs_per_gpu
         _write_json_atomic(work_plan_path, want)
         if existing_plan is None:
             _write_json_atomic(plan_path, want)
 
-    outs = [os.path.join(parts_dir, f"part-{i:02d}.jsonl") for i in range(a.gpus)]
+    outs = [os.path.join(parts_dir, f"part-{i:02d}.jsonl") for i in range(total_parts)]
     launched, threads = [], []
     for i, (inp, out, count) in enumerate(zip(inputs, outs, part_counts)):
         if count == 0:
@@ -341,7 +356,8 @@ def main(argv=None):
         cmd = [a.python, "-m", "ror_set_point.inference.match", *args, "--input", inp, "--out", out, "--resume"]
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=devices[i])
         p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        t = threading.Thread(target=relay, args=(p, f"gpu {i}"), daemon=True)
+        tag = f"gpu {i // a.procs_per_gpu}.{i % a.procs_per_gpu}" if a.procs_per_gpu > 1 else f"gpu {i}"
+        t = threading.Thread(target=relay, args=(p, tag), daemon=True)
         t.start()
         launched.append((i, p))
         threads.append(t)
@@ -354,7 +370,7 @@ def main(argv=None):
 
     tmp_out = a.out + ".tmp"
     if a.partition == "hash":
-        join_hash(outs, order_path, tmp_out, a.gpus, n)
+        join_hash(outs, order_path, tmp_out, total_parts, n)
     else:
         join_contiguous(outs, tmp_out, part_counts)
     os.replace(tmp_out, a.out)

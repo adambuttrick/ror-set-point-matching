@@ -1,9 +1,13 @@
 """Set scoring from a single query encoding and cached E5 passage tokens."""
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import hashlib
+import itertools
 import os
 from pathlib import Path
+import queue
 import sys
+import threading
 
 import numpy as np
 import torch
@@ -16,6 +20,10 @@ from ror_set_point.common.records import load_records, records_file
 from .interaction_alignment import SCHEMA, SCHEMA_V3, AlignedInputs
 from .interaction_encoder import encode_interactions
 from .interaction_features import interaction_features
+try:
+    from .interaction_features import compiled_interaction_features
+except ImportError:
+    compiled_interaction_features = None
 from .interaction_graph import RelationIndex
 from .interaction_model import InteractionModel
 from .match import order, unique
@@ -24,6 +32,33 @@ from .set_model import cuda_amp_dtype
 
 PROJECTED_CACHE_SCHEMA = "ror-fast-projected-cache-v1"
 _BUILD_CHUNK = 8192
+_DONE_SENTINEL = object()
+_ERROR_SENTINEL = object()
+
+
+def _feature_chunk_size(device, n_queries=5120, query_tokens=48, record_tokens=48):
+    """Pick the Stage 1 feature/scorer chunk size from free CUDA memory, or ROR_STAGE1_CHUNK."""
+    raw = os.environ.get("ROR_STAGE1_CHUNK", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            val = 0
+        if val > 0:
+            return val
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return 512
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info(dev)
+    except Exception:
+        return 512
+    wide = max(int(query_tokens), int(record_tokens)) > 48
+    if free_bytes >= 24 * (1 << 30):
+        return 2048 if wide else 4096
+    if free_bytes >= 12 * (1 << 30):
+        return 1024 if wide else 2048
+    return 512
 
 
 def inverse_frequency(ids, vocab):
@@ -159,6 +194,11 @@ class InteractionIndex:
 
     def _init_projected(self, r, rows, cache, scorer, rec_sha, wt_sha, scorer_sha):
         scorer.table = self
+        scorer._compiled = bool(
+            getattr(scorer, "_compile", False)
+            and self.device.type == "cuda"
+            and os.environ.get("ROR_COMPILE_SCORER", "1") != "0"
+        )
         scorer.eval()
         proj_key = {
             "schema": PROJECTED_CACHE_SCHEMA,
@@ -354,6 +394,16 @@ class InteractionIndex:
         scorer.eval()
         return self._prepare(texts, pool, saved=None, scorer=scorer, risk=risk)
 
+    def _use_gpu_lexical(self):
+        return bool(
+            os.environ.get("ROR_GPU_LEXICAL", "1") != "0"
+            and self.device.type == "cuda"
+            and self.shared_order
+            and callable(getattr(self.m.lexical, "can_use_gpu", None))
+            and self.m.lexical.can_use_gpu(self.device)
+            and callable(getattr(self.m.lexical, "gpu_screener", None))
+        )
+
     def scored_blocks(self, texts, pool, scorer, *, workers=1, risk=False):
         """Score texts in 5120-string blocks, overlapping lexical workers when available."""
         if not texts:
@@ -362,6 +412,20 @@ class InteractionIndex:
         if pool is None and workers > 1 and len(texts) > 128 and hasattr(self.m.lexical, "pool"):
             with self.m.lexical.pool(workers) as owned_pool:
                 yield from self.scored_blocks(texts, owned_pool, scorer, workers=1, risk=risk)
+            return
+        if self._use_gpu_lexical():
+            screener = self.m.lexical.gpu_screener(self.device)
+            tok_iter = None
+            if (pool is not None
+                    and callable(getattr(self.m.lexical, "submit_tokenized", None))
+                    and callable(getattr(screener, "screen_tokenized", None))):
+                tok_iter = self.m.lexical.submit_tokenized(texts, pool)
+            for start in range(0, len(texts), 5120):
+                block = texts[start:start + 5120]
+                yield block, *self._prepare(
+                    block, pool, None, scorer, None, risk=risk,
+                    tok_iter=tok_iter, gpu_screener=screener,
+                )
             return
         if pool is not None:
             if self.shared_order:
@@ -378,7 +442,8 @@ class InteractionIndex:
             yield block, *self._prepare(block, None, None, scorer, None, risk=risk)
 
     @torch.no_grad()
-    def _prepare(self, texts, pool, saved, scorer=None, lex=None, *, risk=False):
+    def _prepare(self, texts, pool, saved, scorer=None, lex=None, *, risk=False,
+                 tok_iter=None, gpu_screener=None):
         r = self.m.retriever
         if not texts:
             v_dtype = r.vectors.dtype if r.vectors is not None else torch.float32
@@ -396,8 +461,17 @@ class InteractionIndex:
             risk_out = torch.empty((0,), device=self.device, dtype=torch.float32) if risk else None
             return empty, probs, risk_out
 
+        use_gpu_lex = saved is None and lex is None and (gpu_screener is not None or self._use_gpu_lexical())
+        screener = None
         if saved is None and lex is None:
-            if pool is not None:
+            if use_gpu_lex:
+                screener = gpu_screener if gpu_screener is not None else self.m.lexical.gpu_screener(self.device)
+                if (tok_iter is None
+                        and pool is not None
+                        and callable(getattr(self.m.lexical, "submit_tokenized", None))
+                        and callable(getattr(screener, "screen_tokenized", None))):
+                    tok_iter = self.m.lexical.submit_tokenized(texts, pool)
+            elif pool is not None:
                 if self.shared_order:
                     lex = self.m.lexical.submit_indices(texts, 10, pool)
                 else:
@@ -409,6 +483,8 @@ class InteractionIndex:
 
         enc_kw = _encoder_kwargs(self.query_tokens)
         q, slots, vec, ids, tokens = encode_interactions(r.model, texts, "query", r.query_length, **enc_kw)
+        lex_rows = None
+        lex_dev = None
         if saved is None:
             n_rec = r.vectors.size(0)
             k_dense = min(32, n_rec)
@@ -420,8 +496,19 @@ class InteractionIndex:
                     dense[:, :k_dense] = torch.cat(
                         [(x @ r.vectors.T).float().topk(k_dense, 1).indices for x in q.split(1024)]
                     )
-            hits = torch.full((len(q), 10), -1, dtype=torch.long, pin_memory=q.is_cuda)
-            host = np.asarray(hits)
+            if use_gpu_lex:
+                if tok_iter is not None:
+                    tok_block = list(itertools.islice(tok_iter, len(texts)))
+                    lex_rows = screener.screen_tokenized(tok_block, 10)
+                else:
+                    lex_rows = screener.top_many_indices(texts, 10, pool=pool)
+                if isinstance(lex_rows, torch.Tensor) and lex_rows.ndim == 2 and lex_rows.shape[1] == 10:
+                    lex_dev = lex_rows.to(self.device, dtype=torch.long, non_blocking=True)
+                elif not isinstance(lex_rows, (list, tuple, np.ndarray)):
+                    lex_rows = list(lex_rows)
+            if lex_dev is None:
+                hits = torch.full((len(q), 10), -1, dtype=torch.long, pin_memory=q.is_cuda)
+                host = np.asarray(hits)
 
         q_len = ids.shape[1]
         trim_lens = None
@@ -432,14 +519,28 @@ class InteractionIndex:
         feat_kw = {"rvec_scale": self.vec_scale} if self.vec_scale is not None else {}
         indices, features, logits = [], [], []
         ranks = torch.arange(42, device=q.device).clamp_max(32)
-        for i in range(0, len(q), 512):
-            sel = slice(i, i + 512)
+        step = _feature_chunk_size(self.device, len(q), self.query_tokens, self.record_tokens)
+        use_compiled_feats = (
+            compiled_interaction_features is not None
+            and self.device.type == "cuda"
+            and scorer is not None
+        )
+        for i in range(0, len(q), step):
+            sel = slice(i, i + step)
             if saved is None:
-                # Queue each feature batch while the workers finish later strings.
-                for dest in host[sel]:
-                    row = next(lex)
-                    dest[:len(row)] = row
-                ix, lexical = candidate_union(dense[sel], hits[sel].to(self.device, non_blocking=True))
+                if lex_dev is not None:
+                    ix, lexical = candidate_union(dense[sel], lex_dev[sel])
+                elif lex_rows is not None:
+                    for dest, row in zip(host[sel], lex_rows[sel], strict=True):
+                        row_cut = row[:10]
+                        dest[:len(row_cut)] = row_cut
+                    ix, lexical = candidate_union(dense[sel], hits[sel].to(self.device, non_blocking=True))
+                else:
+                    # Queue each feature batch while the workers finish later strings.
+                    for dest in host[sel]:
+                        row = next(lex)
+                        dest[:len(row)] = row
+                    ix, lexical = candidate_union(dense[sel], hits[sel].to(self.device, non_blocking=True))
             else:
                 ix, lexical = saved[0][sel], saved[1][sel]
             indices.append(ix)
@@ -453,8 +554,15 @@ class InteractionIndex:
                 vec_s, ids_s, toks_s = vec[sel, :t_eff], ids[sel, :t_eff], tokens[sel, :t_eff]
             else:
                 vec_s, ids_s, toks_s = vec[sel], ids[sel], tokens[sel]
-            f = interaction_features(vec_s, ids_s, self.vec, self.ids, ix,
-                                     scores, ranks[:ix.size(1)].expand_as(ix), lexical, self.idf, **feat_kw)
+            if use_compiled_feats:
+                f = compiled_interaction_features(
+                    vec_s, ids_s, self.vec, self.ids, ix,
+                    scores, ranks[:ix.size(1)].expand_as(ix), lexical, self.idf,
+                    compile_enabled=getattr(scorer, "_compiled", False), **feat_kw,
+                )
+            else:
+                f = interaction_features(vec_s, ids_s, self.vec, self.ids, ix,
+                                         scores, ranks[:ix.size(1)].expand_as(ix), lexical, self.idf, **feat_kw)
             f = torch.cat((f, self.graph.features(ix, f)), -1)
             if scorer is not None:
                 part = AlignedInputs(ix, slots[sel], f, toks_s, ids_s)
@@ -475,7 +583,11 @@ class InteractionScorer(nn.Module):
         self.model = InteractionModel(features, align_k=align_k, align_dense_k=align_dense_k)
         self.projected_slots = self.projected_tokens = self.projected_tokens_scale = None
         self._compiled_model = None
-        self._compile = bool(compile)
+        self._compile = bool(compile) and os.environ.get("ROR_COMPILE_SCORER", "1") != "0"
+        table_dev = getattr(table, "device", None)
+        self._compiled = bool(
+            self._compile and table_dev is not None and torch.device(table_dev).type == "cuda"
+        )
         self.register_buffer("mean", torch.zeros(features))
         self.register_buffer("scale", torch.ones(features))
         self.gate = nn.Sequential(nn.Linear(2 * features + 8, 64), nn.SiLU(), nn.Dropout(.15),
@@ -512,9 +624,13 @@ class InteractionScorer(nn.Module):
             ix = batch.index.clamp_min(0).long()
             slots = self.projected_slots[ix] if cached else records[ix].float()
             model_fn = self.model
-            if not self.training and self._compile and batch.index.is_cuda:
+            if (not self.training
+                    and self._compile
+                    and os.environ.get("ROR_COMPILE_SCORER", "1") != "0"
+                    and batch.index.is_cuda):
                 if self._compiled_model is None:
                     self._compiled_model = torch.compile(self.model, dynamic=True)
+                self._compiled = True
                 model_fn = self._compiled_model
             return model_fn(batch.query.float(), slots, self.standardized(batch), valid,
                             evidence=extra, projected=cached)
@@ -568,6 +684,18 @@ class InteractionMatcher:
     def __init__(self, table, scorer, reviewer=None):
         self.table, self.scorer = table, scorer
         self.reviewer = reviewer
+
+    @property
+    def device(self):
+        dev = getattr(self.table, "device", None)
+        if dev is not None:
+            return dev if isinstance(dev, torch.device) else torch.device(dev)
+        m = getattr(self.table, "m", None)
+        r = getattr(m, "retriever", None)
+        dev = getattr(r, "device", None)
+        if dev is None:
+            return torch.device("cpu")
+        return dev if isinstance(dev, torch.device) else torch.device(dev)
 
     @classmethod
     def from_checkpoint(cls, matcher, records, path, cache=None, *, rows=None, records_sha=None,
@@ -712,6 +840,92 @@ class InteractionMatcher:
             block_out[i] = ans
         return block_out
 
+    def _match_overlapped_blocks(self, blocks, benefit, batch_size, batch_tokens, stream_ctx=None):
+        """Overlap Stage 1 (on its own CUDA stream) with Stage 2 via a bounded host-only queue."""
+        q = queue.Queue(maxsize=2)
+        stop_event = threading.Event()
+
+        def _put(item):
+            while not stop_event.is_set():
+                try:
+                    q.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def _producer():
+            try:
+                use_cuda = self.device.type == "cuda" and torch.cuda.is_available()
+                if use_cuda:
+                    torch.cuda.set_device(self.device)
+                ctx = stream_ctx
+                if ctx is None:
+                    if use_cuda:
+                        ctx = torch.cuda.stream(torch.cuda.Stream(device=self.device))
+                    else:
+                        ctx = contextlib.nullcontext()
+                with torch.no_grad(), ctx:
+                    for part, batch, p, risk in blocks:
+                        if stop_event.is_set():
+                            del batch, p, risk
+                            break
+                        widths = benefit.choose(part, batch, p, risk).tolist()
+                        bypass_idx = [i for i, w in enumerate(widths) if w == 0]
+                        review_idx = [i for i, w in enumerate(widths) if w > 0]
+                        bypass_answers = {}
+                        if bypass_idx:
+                            b_ans = self.answers(
+                                batch.index[bypass_idx], p[bypass_idx],
+                                threshold=benefit.policy.skip_threshold,
+                            )
+                            bypass_answers = dict(zip(bypass_idx, b_ans, strict=True))
+                        items = self.review_indices(part, batch, p, review_idx, [widths[i] for i in review_idx])
+                        del batch, p, risk
+                        if stop_event.is_set():
+                            break
+                        part_texts = [t for t, _ in items]
+                        cand_lists = [c for _, c in items]
+                        pretokenized = _tokenize_queries(self.reviewer.packer, part_texts) if review_idx else None
+                        if not _put((len(part), review_idx, bypass_answers, part_texts, cand_lists, pretokenized)):
+                            break
+                    else:
+                        _put(_DONE_SENTINEL)
+            except BaseException as exc:
+                _put((_ERROR_SENTINEL, exc))
+            finally:
+                close = getattr(blocks, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+
+        worker = threading.Thread(target=_producer, name="ror-stage1-producer", daemon=True)
+        worker.start()
+        out = []
+        try:
+            while True:
+                item = q.get()
+                if item is _DONE_SENTINEL:
+                    break
+                if isinstance(item, tuple) and len(item) == 2 and item[0] is _ERROR_SENTINEL:
+                    raise item[1]
+                p_len, p_rev, p_byp, p_texts, p_cands, p_pretok = item
+                out.extend(self._finish_block(
+                    p_len, p_rev, p_byp, p_texts, p_cands, benefit, batch_size, batch_tokens,
+                    pretokenized=p_pretok,
+                ))
+        finally:
+            stop_event.set()
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            worker.join()
+        return out
+
     def match(self, texts, pool=None, *, benefit, batch_size=32, batch_tokens=65536, workers=1):
         """Review every distinct string and restore the original input order."""
         if self.reviewer is None:
@@ -759,6 +973,13 @@ class InteractionMatcher:
             return [out[i] for i in at]
 
         overlap_tok = bool(getattr(self.reviewer, "packed", False))
+        if (overlap_tok
+                and self.device.type == "cuda"
+                and torch.cuda.is_available()
+                and len(strings) > 5120
+                and os.environ.get("ROR_OVERLAP_STAGES", "1") != "0"):
+            out = self._match_overlapped_blocks(blocks, benefit, batch_size, batch_tokens)
+            return [out[i] for i in at]
         if not overlap_tok:
             for part, batch, p, risk in blocks:
                 widths = benefit.choose(part, batch, p, risk).tolist()

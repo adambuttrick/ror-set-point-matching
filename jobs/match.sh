@@ -8,8 +8,9 @@
 #   FAST              path to the fast model folder, for example /fast. Use with MODE=run only.
 #   FAST_CACHE        optional path for the pre-projected fast index cache (auto-prewarmed on multi-GPU FAST)
 #   ALLOW_NEW_RECORDS set to 1 to forward --allow-new-records to match --fast
-#   PARTITION         multi-GPU sharding mode for jobs/shards.py: hash (default) or contiguous
-#   WORKERS           processes for the lexical index for each GPU (default: the vCPUs for each GPU - 1)
+#   PARTITION         sharding mode for jobs/shards.py: hash (default) or contiguous
+#   PROCS_PER_GPU     match processes to run on each GPU (default: 1; >1 shards via jobs/shards.py)
+#   WORKERS           processes for the lexical index per match process (default: vCPUs per process - 1)
 #   MATCH_ARGS        more options of match, for example "--text-field affiliation --chunk-size 50000"
 #   RECORDS, RETRIEVER, SET_MODEL, VECTORS as in lib.sh
 #
@@ -19,10 +20,16 @@ source "$(dirname "$0")/lib.sh"
 
 : "${INPUT:?set INPUT}" "${OUT:?set OUT}"
 MODE=${MODE:-run}
+PROCS_PER_GPU=${PROCS_PER_GPU:-1}
+[[ $PROCS_PER_GPU =~ ^[1-9][0-9]*$ ]] || die "PROCS_PER_GPU must be a positive integer (got $PROCS_PER_GPU)"
 n_gpus=$(gpus)
+if [ "$PROCS_PER_GPU" -gt 1 ] && [ "$n_gpus" -lt 1 ]; then
+    die "PROCS_PER_GPU=$PROCS_PER_GPU requires at least 1 GPU"
+fi
 [ "$n_gpus" -gt 0 ] || log "warning: no GPU; the set model runs on the CPU, about 1 second for each string"
-per_gpu=$(( $(cpus) / (n_gpus > 0 ? n_gpus : 1) ))
-WORKERS=${WORKERS:-$(( per_gpu > 1 ? per_gpu - 1 : 1 ))}
+total_procs=$(( (n_gpus > 0 ? n_gpus : 1) * PROCS_PER_GPU ))
+per_proc=$(( $(cpus) / total_procs ))
+WORKERS=${WORKERS:-$(( per_proc > 1 ? per_proc - 1 : 1 ))}
 
 if [ -n "${FAST:-}" ]; then
     [ "$MODE" = run ] || die "FAST needs MODE=run"
@@ -32,7 +39,7 @@ if [ -n "${FAST:-}" ]; then
     need "$FAST/manifest.json"
     [ -e "$RECORDS/records.jsonl.gz" ] || [ -e "$RECORDS/records.jsonl" ] || [ -e "$RECORDS/train.jsonl" ]         || die "$RECORDS has no records.jsonl.gz, records.jsonl or train.jsonl"
     export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
-    export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-$(( per_gpu > 4 ? (per_gpu / 3 > 8 ? 8 : per_gpu / 3) : 1 ))}
+    export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-$(( per_proc > 4 ? (per_proc / 3 > 8 ? 8 : per_proc / 3) : 1 ))}
 else
     need "$RECORDS/manifest.json"
 fi
@@ -74,7 +81,7 @@ done
 setup_env
 mkdir -p "$(dirname "$OUT")"
 start=$SECONDS
-if [ "$n_gpus" -gt 1 ]; then
+if [ "$n_gpus" -gt 1 ] || [ "$PROCS_PER_GPU" -gt 1 ]; then
     if [ -n "${FAST:-}" ]; then
         if [ "$has_fast_cache_flag" = 0 ]; then
             fast_cache_arg=${fast_cache_arg:-$WORK/fast_index.safetensors}
@@ -97,7 +104,8 @@ FastMatcher(records, model, device="cuda", compile=False, fast_cache=cache,
         mkdir -p "$(dirname "$VECTORS")"
         run "$PY" -m ror_set_point.inference.retriever --model "$RETRIEVER" --records "$RECORDS"             --record-vectors "$VECTORS"
     fi
-    run "$PY" "$CODE/jobs/shards.py" --gpus "$n_gpus" --partition "${PARTITION:-hash}" \
+    run "$PY" "$CODE/jobs/shards.py" --gpus "$n_gpus" --procs-per-gpu "$PROCS_PER_GPU" \
+        --partition "${PARTITION:-hash}" \
         --input "$INPUT" --out "$OUT" --work "$WORK/parts" --python "$PY" -- "${args[@]}"
 else
     if [ -n "${FAST:-}" ]; then

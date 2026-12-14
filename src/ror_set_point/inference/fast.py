@@ -104,7 +104,7 @@ class FastMatcher:
         self.engine = InteractionMatcher.from_checkpoint(
             base, records_dir, scorer, cache=fast_cache, rows=rows,
             records_sha=actual_records_sha, scorer_sha=hashes.get("scorer.safetensors"),
-            allow_new_records=allow_new_records, quantize=quantize_index, compile=False,
+            allow_new_records=allow_new_records, quantize=quantize_index, compile=compile,
         )
         self.engine.reviewer = model
 
