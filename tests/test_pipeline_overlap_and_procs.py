@@ -886,6 +886,17 @@ if "--out" in sys.argv:
     env.pop("WORKERS", None)
     env.pop("RAYON_NUM_THREADS", None)
 
+    actual_cpus = int(
+        subprocess.check_output(
+            ["bash", "-c", f"source {str(repo / 'jobs/lib.sh')!r}; cpus"],
+            env=env,
+            text=True,
+        ).strip()
+    )
+    per_proc = actual_cpus // 3
+    expected_workers = str(max(1, per_proc - 1))
+    expected_rayon = str(min(8, per_proc // 3) if per_proc > 4 else 1)
+
     res = subprocess.run(["bash", str(repo / "jobs" / "match.sh")], env=env, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
     calls = [json.loads(line) for line in invocations.read_text(encoding="utf-8").splitlines()]
@@ -894,13 +905,13 @@ if "--out" in sys.argv:
     assert calls[0]["argv"][0] == "-c"
     assert "FastMatcher" in calls[0]["argv"][1]
     assert calls[0]["CUDA_VISIBLE_DEVICES"] == "0"
-    assert calls[0]["RAYON_NUM_THREADS"] == "2"  # 23 // 3 = 7 -> 7 // 3 = 2
-    # Call 1: shards.py invoked with --gpus 1 --procs-per-gpu 3 and --workers 6 (7 - 1).
+    assert calls[0]["RAYON_NUM_THREADS"] == expected_rayon
+    # Call 1: shards.py invoked with --gpus 1 --procs-per-gpu 3 and budgeted --workers.
     shard_argv = calls[1]["argv"]
     assert shard_argv[0].endswith("jobs/shards.py")
     assert shard_argv[shard_argv.index("--gpus") + 1] == "1"
     assert shard_argv[shard_argv.index("--procs-per-gpu") + 1] == "3"
-    assert shard_argv[shard_argv.index("--workers") + 1] == "6"
+    assert shard_argv[shard_argv.index("--workers") + 1] == expected_workers
 
     # Invalid PROCS_PER_GPU fails cleanly.
     bad_env = dict(env, PROCS_PER_GPU="0")
