@@ -12,9 +12,11 @@ if TYPE_CHECKING:
     from .lexical import LexicalIndex
 
 SHORT_CAP = 16
-DEFAULT_BATCH_QUERIES = 2048
-CUDA_PAIR_BUDGET = 1_000_000
+DEFAULT_BATCH_QUERIES = 512
+CUDA_PAIR_BUDGET = 4_000_000
 CPU_PAIR_BUDGET = 250_000
+CUDA_DENSE_WIN_BYTES = 536_870_912
+CPU_DENSE_WIN_BYTES = 33_554_432
 _INT32_MAX = 0x7FFFFFFF
 
 # Python 3.12+ sum() uses Neumaier compensated float summation; older versions use plain left-to-right addition.
@@ -47,6 +49,7 @@ class GpuLexicalScreener:
         *,
         batch_queries: int = DEFAULT_BATCH_QUERIES,
         pair_budget: int | None = None,
+        dense_window_bytes: int | None = None,
     ):
         self.index = index
         self.device = torch.device(device)
@@ -59,6 +62,8 @@ class GpuLexicalScreener:
         self.pair_budget = default_budget if pair_budget is None else int(pair_budget)
         if self.pair_budget < 1:
             raise ValueError("pair_budget must be >= 1")
+        default_dense = CUDA_DENSE_WIN_BYTES if self.device.type == "cuda" else CPU_DENSE_WIN_BYTES
+        self.dense_window_bytes = default_dense if dense_window_bytes is None else max(0, int(dense_window_bytes))
 
         self.n_records = len(getattr(index, "ror_ids", ()))
         if not index.can_use_gpu() or not hasattr(index, "vocab"):
@@ -98,8 +103,8 @@ class GpuLexicalScreener:
         self.head_cap = head_cap
 
         if n_var == 0 or n_vocab == 0 or head_cap == 0:
-            self.head_tok = torch.empty((n_var, head_cap), dtype=torch.int32, device=dev)
-            self.head_idf = torch.empty((n_var, head_cap), dtype=torch.float64, device=dev)
+            self.head_tok_t = torch.empty((head_cap, n_var), dtype=torch.int32, device=dev)
+            self.head_idf_t = torch.empty((head_cap, n_var), dtype=torch.float64, device=dev)
             self.has_tails = False
             return
 
@@ -110,19 +115,19 @@ class GpuLexicalScreener:
         row = np.repeat(np.arange(n_var, dtype=np.int64), var_len_np)
         col = np.arange(len(var_tok_np), dtype=np.int64) - var_start_np[row]
 
-        head_tok_np = np.full((n_var, head_cap), -1, dtype=np.int32)
-        head_idf_np = np.zeros((n_var, head_cap), dtype=np.float64)
+        head_tok_t_np = np.full((head_cap, n_var), -1, dtype=np.int32)
+        head_idf_t_np = np.zeros((head_cap, n_var), dtype=np.float64)
 
         in_head = col < SHORT_CAP
         if in_head.any():
             h_row = row[in_head]
             h_col = col[in_head]
             h_tok = var_tok_np[in_head]
-            head_tok_np[h_row, h_col] = h_tok
-            head_idf_np[h_row, h_col] = idf_of_np[h_tok]
+            head_tok_t_np[h_col, h_row] = h_tok
+            head_idf_t_np[h_col, h_row] = idf_of_np[h_tok]
 
-        self.head_tok = torch.from_numpy(head_tok_np).to(dev)
-        self.head_idf = torch.from_numpy(head_idf_np).to(dev)
+        self.head_tok_t = torch.from_numpy(head_tok_t_np).to(dev)
+        self.head_idf_t = torch.from_numpy(head_idf_t_np).to(dev)
 
         tail_mask = ~in_head
         self.has_tails = bool(tail_mask.any())
@@ -250,8 +255,20 @@ class GpuLexicalScreener:
         total_expanded = int(end[-1].item())
         base_offset = p_start - (end - num)
 
-        sorted_win_keys, _ = torch.sort(m_of_u * n_vocab + u_i64)
-        last_win_key = u_total - 1
+        use_dense_win = 2 * n_wins * n_vocab <= self.dense_window_bytes
+        if use_dense_win:
+            win_has_tok = torch.zeros((n_wins, n_vocab), dtype=torch.bool, device=dev)
+            win_has_tok[m_of_u, u_i64] = True
+            win_has_gather = torch.zeros((n_wins, n_vocab), dtype=torch.bool, device=dev)
+            gather_u = self.df[u_i64] <= gather_df_i32
+            win_has_gather[m_of_u[gather_u], u_i64[gather_u]] = True
+            sorted_win_keys = None
+            last_win_key = 0
+        else:
+            win_has_tok = None
+            win_has_gather = None
+            sorted_win_keys, _ = torch.sort(m_of_u * n_vocab + u_i64)
+            last_win_key = u_total - 1
 
         head_cap = self.head_cap
         zero_f64 = self._zero_f64
@@ -275,28 +292,32 @@ class GpuLexicalScreener:
             var_id = unique_keys - win_id * n_var
             del unique_keys
 
-            tok_mat = self.head_tok[var_id]
-            valid = tok_mat >= 0
-            tok_i64 = tok_mat.clamp_min(0).to(torch.int64)
-            probe = win_id.unsqueeze(1) * n_vocab + tok_i64
-            idx = torch.searchsorted(sorted_win_keys, probe)
-            hit = valid & (idx < u_total) & (sorted_win_keys[idx.clamp_max(last_win_key)] == probe)
-            gathered = (hit & (self.df[tok_i64] <= gather_df_i32)).any(dim=1)
-            del tok_mat, valid, tok_i64, probe, idx
-
-            vals_t = torch.where(hit, self.head_idf[var_id], zero_f64).transpose(0, 1).contiguous()
-            del hit
-
-            s = vals_t[0].clone()
-            if _PY_SUM_NEUMAIER:
-                c = torch.zeros(var_id.numel(), dtype=torch.float64, device=dev)
-                for col in range(1, head_cap):
-                    s, c = _accumulate_neumaier(s, c, vals_t[col])
-            else:
-                c = None
-                for col in range(1, head_cap):
-                    s = s + vals_t[col]
-            del vals_t
+            s = None
+            c = torch.zeros(var_id.numel(), dtype=torch.float64, device=dev) if _PY_SUM_NEUMAIER else None
+            gathered = None
+            for col in range(head_cap):
+                tok_c = self.head_tok_t[col, var_id]
+                valid_c = tok_c >= 0
+                tok_i64 = tok_c.clamp_min(0).to(torch.int64)
+                if win_has_tok is not None:
+                    hit_c = valid_c & win_has_tok[win_id, tok_i64]
+                    gath_c = valid_c & win_has_gather[win_id, tok_i64]
+                else:
+                    probe_c = win_id * n_vocab + tok_i64
+                    idx_c = torch.searchsorted(sorted_win_keys, probe_c)
+                    hit_c = valid_c & (idx_c < u_total) & (sorted_win_keys[idx_c.clamp_max(last_win_key)] == probe_c)
+                    gath_c = hit_c & (self.df[tok_i64] <= gather_df_i32)
+                val_c = torch.where(hit_c, self.head_idf_t[col, var_id], zero_f64)
+                if col == 0:
+                    s = val_c
+                    gathered = gath_c
+                else:
+                    gathered = gathered | gath_c
+                    if c is not None:
+                        s, c = _accumulate_neumaier(s, c, val_c)
+                    else:
+                        s = s + val_c
+                del tok_c, valid_c, tok_i64, hit_c, gath_c, val_c
 
             if self.has_tails:
                 long_pos = torch.nonzero(self.var_len[var_id] > head_cap, as_tuple=False).squeeze(-1)
@@ -316,14 +337,18 @@ class GpuLexicalScreener:
                         in_bounds = col_offsets.unsqueeze(0) < l_len.unsqueeze(1)
                         t_idx = (l_start.unsqueeze(1) + col_offsets.unsqueeze(0)).clamp_max(tail_last)
                         t_tok_i64 = self.tail_tok[t_idx].to(torch.int64)
-                        probe_t = l_win.unsqueeze(1) * n_vocab + t_tok_i64
-                        s_idx = torch.searchsorted(sorted_win_keys, probe_t)
-                        t_hit = (
-                            in_bounds
-                            & (s_idx < u_total)
-                            & (sorted_win_keys[s_idx.clamp_max(last_win_key)] == probe_t)
-                        )
-                        l_gath = l_gath | (t_hit & (self.df[t_tok_i64] <= gather_df_i32)).any(dim=1)
+                        if win_has_tok is not None:
+                            t_hit = in_bounds & win_has_tok[l_win.unsqueeze(1), t_tok_i64]
+                            l_gath = l_gath | (in_bounds & win_has_gather[l_win.unsqueeze(1), t_tok_i64]).any(dim=1)
+                        else:
+                            probe_t = l_win.unsqueeze(1) * n_vocab + t_tok_i64
+                            s_idx = torch.searchsorted(sorted_win_keys, probe_t)
+                            t_hit = (
+                                in_bounds
+                                & (s_idx < u_total)
+                                & (sorted_win_keys[s_idx.clamp_max(last_win_key)] == probe_t)
+                            )
+                            l_gath = l_gath | (t_hit & (self.df[t_tok_i64] <= gather_df_i32)).any(dim=1)
                         t_vals_t = torch.where(t_hit, self.tail_idf[t_idx], zero_f64).transpose(0, 1).contiguous()
                         for bcol in range(block_w):
                             if l_c is not None:

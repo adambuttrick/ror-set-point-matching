@@ -197,7 +197,7 @@ class InteractionIndex:
         scorer._compiled = bool(
             getattr(scorer, "_compile", False)
             and self.device.type == "cuda"
-            and os.environ.get("ROR_COMPILE_SCORER", "1") != "0"
+            and os.environ.get("ROR_COMPILE_SCORER", "0") == "1"
         )
         scorer.eval()
         proj_key = {
@@ -394,10 +394,14 @@ class InteractionIndex:
         scorer.eval()
         return self._prepare(texts, pool, saved=None, scorer=scorer, risk=risk)
 
-    def _use_gpu_lexical(self):
+    def _use_gpu_lexical(self, *, has_pool=False, workers=1):
+        mode = os.environ.get("ROR_GPU_LEXICAL", "auto").strip().lower()
+        if mode in ("0", "false", "off"):
+            return False
+        if mode not in ("1", "true", "on") and (has_pool or workers > 1):
+            return False
         return bool(
-            os.environ.get("ROR_GPU_LEXICAL", "1") != "0"
-            and self.device.type == "cuda"
+            self.device.type == "cuda"
             and self.shared_order
             and callable(getattr(self.m.lexical, "can_use_gpu", None))
             and self.m.lexical.can_use_gpu(self.device)
@@ -409,7 +413,7 @@ class InteractionIndex:
         if not texts:
             return
         scorer.eval()
-        if self._use_gpu_lexical():
+        if self._use_gpu_lexical(has_pool=pool is not None, workers=workers):
             screener = self.m.lexical.gpu_screener(self.device)
             tok_iter = None
             if (pool is not None
@@ -461,7 +465,11 @@ class InteractionIndex:
             risk_out = torch.empty((0,), device=self.device, dtype=torch.float32) if risk else None
             return empty, probs, risk_out
 
-        use_gpu_lex = saved is None and lex is None and (gpu_screener is not None or self._use_gpu_lexical())
+        use_gpu_lex = (
+            saved is None
+            and lex is None
+            and (gpu_screener is not None or self._use_gpu_lexical(has_pool=pool is not None))
+        )
         screener = None
         if saved is None and lex is None:
             if use_gpu_lex:
@@ -583,7 +591,7 @@ class InteractionScorer(nn.Module):
         self.model = InteractionModel(features, align_k=align_k, align_dense_k=align_dense_k)
         self.projected_slots = self.projected_tokens = self.projected_tokens_scale = None
         self._compiled_model = None
-        self._compile = bool(compile) and os.environ.get("ROR_COMPILE_SCORER", "1") != "0"
+        self._compile = bool(compile) and os.environ.get("ROR_COMPILE_SCORER", "0") == "1"
         table_dev = getattr(table, "device", None)
         self._compiled = bool(
             self._compile and table_dev is not None and torch.device(table_dev).type == "cuda"
@@ -626,7 +634,7 @@ class InteractionScorer(nn.Module):
             model_fn = self.model
             if (not self.training
                     and self._compile
-                    and os.environ.get("ROR_COMPILE_SCORER", "1") != "0"
+                    and os.environ.get("ROR_COMPILE_SCORER", "0") == "1"
                     and batch.index.is_cuda):
                 if self._compiled_model is None:
                     self._compiled_model = torch.compile(self.model, dynamic=True)
@@ -854,15 +862,21 @@ class InteractionMatcher:
                     continue
             return False
 
+        use_cuda = self.device.type == "cuda" and torch.cuda.is_available()
+        cuda_dev_idx = (
+            (self.device.index if self.device.index is not None else torch.cuda.current_device())
+            if use_cuda
+            else None
+        )
+
         def _producer():
             try:
-                use_cuda = self.device.type == "cuda" and torch.cuda.is_available()
                 if use_cuda:
-                    torch.cuda.set_device(self.device)
+                    torch.cuda.set_device(cuda_dev_idx)
                 ctx = stream_ctx
                 if ctx is None:
                     if use_cuda:
-                        ctx = torch.cuda.stream(torch.cuda.Stream(device=self.device))
+                        ctx = torch.cuda.stream(torch.cuda.Stream(device=cuda_dev_idx))
                     else:
                         ctx = contextlib.nullcontext()
                 with torch.no_grad(), ctx:
@@ -936,7 +950,7 @@ class InteractionMatcher:
         if (pool is None
                 and workers > 1
                 and len(strings) > 128
-                and not self.table._use_gpu_lexical()
+                and not self.table._use_gpu_lexical(has_pool=False, workers=workers)
                 and hasattr(self.table.m.lexical, "pool")):
             with self.table.m.lexical.pool(workers) as owned_pool:
                 return self.match(

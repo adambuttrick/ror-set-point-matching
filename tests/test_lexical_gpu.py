@@ -292,9 +292,11 @@ def test_chunked_pair_budget_and_small_batch_queries_exact(rich_index_and_querie
     subset = queries[:180]
     expected = ix.many_indices(subset, k=15)
 
-    # Force multi-subbatch AND multi-chunk mid-posting-list splitting.
-    screener = GpuLexicalScreener(ix, "cpu", batch_queries=17, pair_budget=37)
-    assert screener.top_many_indices(subset, k=15) == expected
+    # Force multi-subbatch AND multi-chunk mid-posting-list splitting across both dense lookup and searchsorted fallback.
+    screener_dense = GpuLexicalScreener(ix, "cpu", batch_queries=17, pair_budget=37, dense_window_bytes=33_554_432)
+    assert screener_dense.top_many_indices(subset, k=15) == expected
+    screener_sparse = GpuLexicalScreener(ix, "cpu", batch_queries=17, pair_budget=37, dense_window_bytes=0)
+    assert screener_sparse.top_many_indices(subset, k=15) == expected
 
 
 @pytest.mark.parametrize("gather_df", [40, 5, 1, 0, -1, 10**12])

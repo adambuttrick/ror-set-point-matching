@@ -258,8 +258,14 @@ def test_match_dispatch_overlapped_only_when_cuda_packed_and_multi_block(monkeyp
         events.append(("stream_ctx", type(s).__name__))
         yield
 
+    def _fake_set_device(d):
+        # Match real PyTorch torch.cuda.set_device validation: indexless torch.device("cuda") raises ValueError!
+        torch._utils._get_device_index(d)
+        events.append(("set_device", d))
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "set_device", lambda d: events.append(("set_device", d)))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "set_device", _fake_set_device)
     monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
     monkeypatch.delenv("ROR_OVERLAP_STAGES", raising=False)
@@ -285,9 +291,17 @@ def test_match_dispatch_overlapped_only_when_cuda_packed_and_multi_block(monkeyp
     big = [f"q{i}" for i in range(5125)]
     out_big = engine.match(big, benefit=benefit)
     assert len(out_big) == 5125
-    assert ("set_device", cuda_dev) in events
-    assert ("Stream", cuda_dev) in events
+    assert ("set_device", 0) in events
+    assert ("Stream", 0) in events
     assert ("stream_ctx", "_FakeStream") in events
+
+    # Also verify indexless torch.device("cuda") resolves current_device() without raising ValueError.
+    events.clear()
+    table_no_idx = SimpleNamespace(m=matcher_base, device=torch.device("cuda"), scored_blocks=make_blocks)
+    engine_no_idx = InteractionMatcher(table_no_idx, object(), reviewer=rev)
+    assert engine_no_idx.match(big, benefit=benefit) == out_big
+    assert ("set_device", 0) in events
+    assert ("Stream", 0) in events
 
     # ROR_OVERLAP_STAGES=0 disables two-stream overlap even for > 5120 strings.
     events.clear()
@@ -418,8 +432,12 @@ def test_gpu_lexical_hook_top_many_and_submit_tokenized_paths(tmp_path, monkeypa
     )
     assert not flag_table._use_gpu_lexical()  # CPU device -> False
     flag_table.device = torch.device("cuda:0")
-    assert flag_table._use_gpu_lexical() is True
+    assert flag_table._use_gpu_lexical() is True  # auto + no pool + workers=1 -> True
     assert gpu_flag_calls == [torch.device("cuda:0")]
+    assert flag_table._use_gpu_lexical(has_pool=True) is False  # auto + active CPU pool -> False
+    assert flag_table._use_gpu_lexical(workers=4) is False  # auto + multi-worker -> False
+    monkeypatch.setenv("ROR_GPU_LEXICAL", "1")
+    assert flag_table._use_gpu_lexical(has_pool=True, workers=4) is True  # forced on
     monkeypatch.setenv("ROR_GPU_LEXICAL", "0")
     assert flag_table._use_gpu_lexical() is False
     monkeypatch.delenv("ROR_GPU_LEXICAL", raising=False)
@@ -444,7 +462,7 @@ def test_gpu_lexical_hook_top_many_and_submit_tokenized_paths(tmp_path, monkeypa
         SimpleNamespace(k=32, lexical_k=10, cap=42, retriever=retriever, lexical=lex_top),
         tmp_path,
     )
-    monkeypatch.setattr(table_top, "_use_gpu_lexical", lambda: True)
+    monkeypatch.setattr(table_top, "_use_gpu_lexical", lambda **kw: True)
 
     texts_small = [str(i) for i in range(12)]
     pool_sentinel = object()
@@ -479,7 +497,7 @@ def test_gpu_lexical_hook_top_many_and_submit_tokenized_paths(tmp_path, monkeypa
         SimpleNamespace(k=32, lexical_k=10, cap=42, retriever=retriever, lexical=lex_tok),
         tmp_path,
     )
-    monkeypatch.setattr(table_tok, "_use_gpu_lexical", lambda: True)
+    monkeypatch.setattr(table_tok, "_use_gpu_lexical", lambda **kw: True)
     monkeypatch.setenv("ROR_STAGE1_CHUNK", "2048")
 
     # Stub interaction_features to keep 5130-string test fast while preserving exact lexical rank checks.
@@ -526,6 +544,11 @@ def test_scorer_compile_flags_compiled_features_hook_and_fast_compile_wiring(tmp
     cuda_table = SimpleNamespace(device=torch.device("cuda:0"))
     cpu_table = SimpleNamespace(device=torch.device("cpu"))
 
+    # Default is off unless ROR_COMPILE_SCORER=1 is explicitly enabled.
+    s_default_off = InteractionScorer(cuda_table, compile=True)
+    assert s_default_off._compile is False and s_default_off._compiled is False
+
+    monkeypatch.setenv("ROR_COMPILE_SCORER", "1")
     s_cuda_on = InteractionScorer(cuda_table, compile=True)
     assert s_cuda_on._compile is True and s_cuda_on._compiled is True
 

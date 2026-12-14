@@ -273,6 +273,10 @@ def test_ror_e5_packed_env_var_controls_default(monkeypatch):
         return False
 
     monkeypatch.setattr(interaction_encoder, "_can_use_unpadded_xlmr", spy_can_use)
+    monkeypatch.delenv("ROR_E5_PACKED", raising=False)
+    encode_interactions(model, ["a b"], "query", max_length=16)
+    assert calls[-1] is False
+
     monkeypatch.setenv("ROR_E5_PACKED", "0")
     encode_interactions(model, ["a b"], "query", max_length=16)
     assert calls[-1] is False
@@ -529,6 +533,8 @@ def test_can_compile_features_guards(monkeypatch):
 
     cuda_qvec = _CudaDummy()
     with torch.no_grad():
+        monkeypatch.delenv("ROR_COMPILE_FEATURES", raising=False)
+        assert feat_mod._can_compile_features(cuda_qvec, 64, 4, True) is False
         monkeypatch.setenv("ROR_COMPILE_FEATURES", "1")
         assert feat_mod._can_compile_features(cuda_qvec, 64, 4, True) is True
         assert feat_mod._can_compile_features(cuda_qvec, 63, 4, True) is False

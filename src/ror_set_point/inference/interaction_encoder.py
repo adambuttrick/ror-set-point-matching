@@ -2,6 +2,7 @@
 from functools import lru_cache
 import itertools
 import os
+import threading
 
 import numpy as np
 import torch
@@ -17,7 +18,7 @@ _DISALLOWED_POOLING_MODES = (
     "pooling_mode_lasttoken",
 )
 
-_PIN_TRANSFERS = {}
+_PIN_TRANSFERS = threading.local()
 
 
 class _PinnedTransfer:
@@ -56,10 +57,13 @@ def _to_device(arrays, device, slot):
     if device.type != "cuda":
         return tuple(torch.from_numpy(np.ascontiguousarray(x)).to(device) for x in arrays)
     key = device.index if device.index is not None else torch.cuda.current_device()
-    transfer = _PIN_TRANSFERS.get(key)
+    by_dev = getattr(_PIN_TRANSFERS, "by_dev", None)
+    if by_dev is None:
+        by_dev = _PIN_TRANSFERS.by_dev = {}
+    transfer = by_dev.get(key)
     if transfer is None:
         transfer = _PinnedTransfer(device)
-        _PIN_TRANSFERS[key] = transfer
+        by_dev[key] = transfer
     return transfer.to_device(arrays, slot)
 
 
@@ -409,7 +413,7 @@ def encode_interactions(
     projection = _projection(dim, device, dtype)
     special_ids = tuple(tok.all_special_ids)
 
-    use_packed = (os.environ.get("ROR_E5_PACKED", "1") != "0") if packed is None else bool(packed)
+    use_packed = (os.environ.get("ROR_E5_PACKED", "0") == "1") if packed is None else bool(packed)
     if _can_use_unpadded_xlmr(model, device, use_packed):
         _encode_unpadded_xlmr(
             model,

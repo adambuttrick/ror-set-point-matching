@@ -150,7 +150,7 @@ def _can_compile_features(qvec, b, c, compile_enabled):
         and b >= 64
         and c > 0
         and not torch.is_grad_enabled()
-        and os.environ.get("ROR_COMPILE_FEATURES", "1") != "0"
+        and os.environ.get("ROR_COMPILE_FEATURES", "0") == "1"
     )
 
 
