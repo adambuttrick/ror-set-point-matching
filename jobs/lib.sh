@@ -22,7 +22,13 @@ cpus() {
 }
 
 gpus() {
-    if command -v nvidia-smi > /dev/null; then nvidia-smi -L | grep -c '^GPU' || true; else echo 0; fi
+    if [ -n "${CUDA_VISIBLE_DEVICES+x}" ]; then
+        awk -F',' '{n=0; for(i=1;i<=NF;i++){gsub(/^[[:space:]]+|[[:space:]]+$/,"",$i); if($i!="" && $i!="-1") n++} print n}' <<< "$CUDA_VISIBLE_DEVICES"
+    elif command -v nvidia-smi > /dev/null; then
+        nvidia-smi -L | grep -c '^GPU' || true
+    else
+        echo 0
+    fi
 }
 
 # Python with the code alone. The steps for data and evaluation need only the standard library.

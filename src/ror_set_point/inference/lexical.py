@@ -356,6 +356,10 @@ class LexicalIndex:
 
     def pool(self, workers):
         """workers forked processes for top_many, to keep between calls (not on Windows)."""
+        screeners = self.__dict__.get("_gpu_screeners")
+        if screeners:
+            for dev in [d for d in screeners if getattr(d, "type", None) == "cuda"]:
+                del screeners[dev]
         _set_index(self)
         gc.freeze()
         return _FrozenPool(multiprocessing.get_context("fork").Pool(workers, _init_worker, (self,)))

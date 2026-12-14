@@ -8,6 +8,7 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import uuid
 
 import numpy as np
 import torch
@@ -34,6 +35,7 @@ PROJECTED_CACHE_SCHEMA = "ror-fast-projected-cache-v1"
 _BUILD_CHUNK = 8192
 _DONE_SENTINEL = object()
 _ERROR_SENTINEL = object()
+_SCORER_COMPILE_LOCK = threading.Lock()
 
 
 def _feature_chunk_size(device, n_queries=5120, query_tokens=48, record_tokens=48):
@@ -106,7 +108,7 @@ def _module_sha256(module):
 def _save_safetensors_atomic(tensors, path, metadata):
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         save_file(tensors, str(tmp), metadata=metadata)
         os.replace(tmp, target)
@@ -208,6 +210,8 @@ class InteractionIndex:
             "record_tokens": str(self.record_tokens),
             "quantize": "1" if self.quantize else "0",
         }
+        if self.device.type == "cuda" and os.environ.get("ROR_E5_PACKED", "0") == "1":
+            proj_key["e5_packed"] = "1"
         vec_dtype = torch.float16 if self.device.type == "cuda" else torch.float32
         amp_dtype = cuda_amp_dtype() if self.device.type == "cuda" else torch.float32
         if cache and Path(cache).is_file():
@@ -326,9 +330,12 @@ class InteractionIndex:
 
     def _init_raw(self, r, rows, cache):
         fields = ("slots", "vec", "ids", "idf", "tokens")
+        raw_key = dict(self.key)
+        if self.device.type == "cuda" and os.environ.get("ROR_E5_PACKED", "0") == "1":
+            raw_key["e5_packed"] = "1"
         if cache and Path(cache).is_file():
             with safe_open(cache, framework="pt", device=str(self.device)) as f:
-                if f.metadata() != self.key:
+                if f.metadata() != raw_key:
                     raise ValueError("record cache differs from the retriever or records")
                 keys = set(f.keys())
                 if r.vectors is not None or "retriever_vectors" in keys:
@@ -383,7 +390,7 @@ class InteractionIndex:
             tensors = {name: getattr(self, name).cpu() for name in fields}
             if r.vectors is not None:
                 tensors["retriever_vectors"] = r.vectors.cpu()
-            _save_safetensors_atomic(tensors, cache, self.key)
+            _save_safetensors_atomic(tensors, cache, raw_key)
 
     def prepare(self, texts, pool=None, saved=None):
         """One E5 pass supplies both dense retrieval and token features. saved is for teacher rows only."""
@@ -413,7 +420,13 @@ class InteractionIndex:
         if not texts:
             return
         scorer.eval()
-        if self._use_gpu_lexical(has_pool=pool is not None, workers=workers):
+        cuda_live = (
+            self.device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+        )
+        eff_workers = 1 if (pool is None and cuda_live) else workers
+        if self._use_gpu_lexical(has_pool=pool is not None, workers=eff_workers):
             screener = self.m.lexical.gpu_screener(self.device)
             tok_iter = None
             if (pool is not None
@@ -427,8 +440,8 @@ class InteractionIndex:
                     tok_iter=tok_iter, gpu_screener=screener,
                 )
             return
-        if pool is None and workers > 1 and len(texts) > 128 and hasattr(self.m.lexical, "pool"):
-            with self.m.lexical.pool(workers) as owned_pool:
+        if pool is None and eff_workers > 1 and len(texts) > 128 and hasattr(self.m.lexical, "pool"):
+            with self.m.lexical.pool(eff_workers) as owned_pool:
                 yield from self.scored_blocks(texts, owned_pool, scorer, workers=1, risk=risk)
             return
         if pool is not None:
@@ -563,10 +576,15 @@ class InteractionIndex:
             else:
                 vec_s, ids_s, toks_s = vec[sel], ids[sel], tokens[sel]
             if use_compiled_feats:
+                feat_compile = getattr(
+                    scorer,
+                    "_compile_requested",
+                    getattr(scorer, "_compiled", False),
+                )
                 f = compiled_interaction_features(
                     vec_s, ids_s, self.vec, self.ids, ix,
                     scores, ranks[:ix.size(1)].expand_as(ix), lexical, self.idf,
-                    compile_enabled=getattr(scorer, "_compiled", False), **feat_kw,
+                    compile_enabled=feat_compile, **feat_kw,
                 )
             else:
                 f = interaction_features(vec_s, ids_s, self.vec, self.ids, ix,
@@ -591,7 +609,8 @@ class InteractionScorer(nn.Module):
         self.model = InteractionModel(features, align_k=align_k, align_dense_k=align_dense_k)
         self.projected_slots = self.projected_tokens = self.projected_tokens_scale = None
         self._compiled_model = None
-        self._compile = bool(compile) and os.environ.get("ROR_COMPILE_SCORER", "0") == "1"
+        self._compile_requested = bool(compile)
+        self._compile = self._compile_requested and os.environ.get("ROR_COMPILE_SCORER", "0") == "1"
         table_dev = getattr(table, "device", None)
         self._compiled = bool(
             self._compile and table_dev is not None and torch.device(table_dev).type == "cuda"
@@ -637,7 +656,9 @@ class InteractionScorer(nn.Module):
                     and os.environ.get("ROR_COMPILE_SCORER", "0") == "1"
                     and batch.index.is_cuda):
                 if self._compiled_model is None:
-                    self._compiled_model = torch.compile(self.model, dynamic=True)
+                    with _SCORER_COMPILE_LOCK:
+                        if self._compiled_model is None:
+                            self._compiled_model = torch.compile(self.model, dynamic=True)
                 self._compiled = True
                 model_fn = self._compiled_model
             return model_fn(batch.query.float(), slots, self.standardized(batch), valid,
@@ -692,6 +713,7 @@ class InteractionMatcher:
     def __init__(self, table, scorer, reviewer=None):
         self.table, self.scorer = table, scorer
         self.reviewer = reviewer
+        self._stage1_stream = None
 
     @property
     def device(self):
@@ -868,6 +890,17 @@ class InteractionMatcher:
             if use_cuda
             else None
         )
+        caller_stream = None
+        stage1_stream = None
+        if stream_ctx is None and use_cuda:
+            caller_stream = torch.cuda.current_stream(cuda_dev_idx)
+            cached_stream = getattr(self, "_stage1_stream", None)
+            cached_idx = getattr(getattr(cached_stream, "device", None), "index", None)
+            if cached_stream is None or cached_idx != cuda_dev_idx:
+                cached_stream = torch.cuda.Stream(device=cuda_dev_idx)
+                self._stage1_stream = cached_stream
+            stage1_stream = cached_stream
+            stage1_stream.wait_stream(caller_stream)
 
         def _producer():
             try:
@@ -875,10 +908,11 @@ class InteractionMatcher:
                     torch.cuda.set_device(cuda_dev_idx)
                 ctx = stream_ctx
                 if ctx is None:
-                    if use_cuda:
-                        ctx = torch.cuda.stream(torch.cuda.Stream(device=cuda_dev_idx))
-                    else:
-                        ctx = contextlib.nullcontext()
+                    ctx = (
+                        torch.cuda.stream(stage1_stream)
+                        if stage1_stream is not None
+                        else contextlib.nullcontext()
+                    )
                 with torch.no_grad(), ctx:
                     for part, batch, p, risk in blocks:
                         if stop_event.is_set():
@@ -918,10 +952,12 @@ class InteractionMatcher:
         worker = threading.Thread(target=_producer, name="ror-stage1-producer", daemon=True)
         worker.start()
         out = []
+        completed_cleanly = False
         try:
             while True:
                 item = q.get()
                 if item is _DONE_SENTINEL:
+                    completed_cleanly = True
                     break
                 if isinstance(item, tuple) and len(item) == 2 and item[0] is _ERROR_SENTINEL:
                     raise item[1]
@@ -938,6 +974,11 @@ class InteractionMatcher:
                 except queue.Empty:
                     break
             worker.join()
+            if stage1_stream is not None:
+                if completed_cleanly and caller_stream is not None:
+                    caller_stream.wait_stream(stage1_stream)
+                else:
+                    stage1_stream.synchronize()
         return out
 
     def match(self, texts, pool=None, *, benefit, batch_size=32, batch_tokens=65536, workers=1):
@@ -947,8 +988,14 @@ class InteractionMatcher:
         if not texts:
             return []
         strings, at = unique(texts)
+        cuda_live = (
+            self.device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+        )
         if (pool is None
                 and workers > 1
+                and not cuda_live
                 and len(strings) > 128
                 and not self.table._use_gpu_lexical(has_pool=False, workers=workers)
                 and hasattr(self.table.m.lexical, "pool")):
@@ -963,7 +1010,11 @@ class InteractionMatcher:
             and hasattr(self.reviewer, "cfg")
             and getattr(self.reviewer.packer, "ids_list", None) == getattr(self.table.m.retriever, "ids", None)
         )
-        blocks = self.table.scored_blocks(strings, pool, self.scorer)
+        blocks = (
+            self.table.scored_blocks(strings, pool, self.scorer, workers=workers)
+            if workers != 1 and isinstance(self.table, InteractionIndex)
+            else self.table.scored_blocks(strings, pool, self.scorer)
+        )
 
         out = []
         if not use_indices:

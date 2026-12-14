@@ -1,6 +1,7 @@
 """Summarize query and candidate token matches for a learned set scorer."""
 
 import os
+import threading
 
 import torch
 
@@ -128,19 +129,25 @@ def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf,
 
 _COMPILED_INTERACTION_FEATURES = None
 _COMPILE_FAILED = False
+_COMPILE_LOCK = threading.Lock()
 
 
 def _get_compiled_interaction_features():
     global _COMPILED_INTERACTION_FEATURES, _COMPILE_FAILED
     if _COMPILE_FAILED:
         return None
-    if _COMPILED_INTERACTION_FEATURES is None:
-        try:
-            _COMPILED_INTERACTION_FEATURES = torch.compile(interaction_features, dynamic=True)
-        except Exception:
-            _COMPILE_FAILED = True
+    if _COMPILED_INTERACTION_FEATURES is not None:
+        return _COMPILED_INTERACTION_FEATURES
+    with _COMPILE_LOCK:
+        if _COMPILE_FAILED:
             return None
-    return _COMPILED_INTERACTION_FEATURES
+        if _COMPILED_INTERACTION_FEATURES is None:
+            try:
+                _COMPILED_INTERACTION_FEATURES = torch.compile(interaction_features, dynamic=True)
+            except Exception:
+                _COMPILE_FAILED = True
+                return None
+        return _COMPILED_INTERACTION_FEATURES
 
 
 def _can_compile_features(qvec, b, c, compile_enabled):
@@ -180,7 +187,8 @@ def compiled_interaction_features(
                 out = interaction_features(
                     qvec, qids, rvec, rids, index, scores, ranks, lex, idf, rvec_scale=rvec_scale
                 )
-                _COMPILE_FAILED = True
-                _COMPILED_INTERACTION_FEATURES = None
+                with _COMPILE_LOCK:
+                    _COMPILE_FAILED = True
+                    _COMPILED_INTERACTION_FEATURES = None
                 return out
     return interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf, rvec_scale=rvec_scale)

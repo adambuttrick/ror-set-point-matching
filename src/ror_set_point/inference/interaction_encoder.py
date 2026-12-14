@@ -1,4 +1,5 @@
 """Frozen E5 features for matching query tokens against precomputed passage tokens."""
+from collections import OrderedDict
 from functools import lru_cache
 import itertools
 import os
@@ -18,7 +19,9 @@ _DISALLOWED_POOLING_MODES = (
     "pooling_mode_lasttoken",
 )
 
-_PIN_TRANSFERS = threading.local()
+_PIN_TRANSFERS = OrderedDict()
+_PIN_LOCK = threading.Lock()
+_MAX_PIN_TRANSFERS = 8
 
 
 class _PinnedTransfer:
@@ -26,44 +29,66 @@ class _PinnedTransfer:
 
     def __init__(self, device):
         self.device = device
+        self._lock = threading.Lock()
         with torch.cuda.device(device):
             self._slots = [({}, torch.cuda.Event(), False), ({}, torch.cuda.Event(), False)]
 
+    def sync_all(self):
+        with self._lock:
+            for idx, (bufs, ev, armed) in enumerate(self._slots):
+                if armed:
+                    ev.synchronize()
+                    self._slots[idx] = (bufs, ev, False)
+
     def to_device(self, arrays, slot):
-        idx = slot & 1
-        bufs, ev, armed = self._slots[idx]
-        if armed:
-            ev.synchronize()
-            self._slots[idx] = (bufs, ev, False)
-        out = []
-        for key, arr in enumerate(arrays):
-            src = torch.from_numpy(np.ascontiguousarray(arr))
-            n = src.numel()
-            bkey = (key, src.dtype)
-            buf = bufs.get(bkey)
-            if buf is None or buf.numel() < n:
-                cap = max(n, buf.numel() * 2 if buf is not None else 0)
-                buf = torch.empty(cap, dtype=src.dtype, pin_memory=True)
-                bufs[bkey] = buf
-            view = buf[:n].view(src.shape)
-            view.copy_(src)
-            out.append(view.to(self.device, non_blocking=True))
-        ev.record(torch.cuda.current_stream(self.device))
-        self._slots[idx] = (bufs, ev, True)
-        return tuple(out)
+        with self._lock:
+            idx = slot & 1
+            bufs, ev, armed = self._slots[idx]
+            if armed:
+                ev.synchronize()
+                self._slots[idx] = (bufs, ev, False)
+            out = []
+            enqueued = False
+            try:
+                for key, arr in enumerate(arrays):
+                    src = torch.from_numpy(np.ascontiguousarray(arr))
+                    n = src.numel()
+                    bkey = (key, src.dtype)
+                    buf = bufs.get(bkey)
+                    if buf is None or buf.numel() < n:
+                        cap = max(n, buf.numel() * 2 if buf is not None else 0)
+                        buf = torch.empty(cap, dtype=src.dtype, pin_memory=True)
+                        bufs[bkey] = buf
+                    view = buf[:n].view(src.shape)
+                    view.copy_(src)
+                    enqueued = True
+                    out.append(view.to(self.device, non_blocking=True))
+            finally:
+                if enqueued:
+                    ev.record(torch.cuda.current_stream(self.device))
+                    self._slots[idx] = (bufs, ev, True)
+            return tuple(out)
 
 
 def _to_device(arrays, device, slot):
     if device.type != "cuda":
         return tuple(torch.from_numpy(np.ascontiguousarray(x)).to(device) for x in arrays)
-    key = device.index if device.index is not None else torch.cuda.current_device()
-    by_dev = getattr(_PIN_TRANSFERS, "by_dev", None)
-    if by_dev is None:
-        by_dev = _PIN_TRANSFERS.by_dev = {}
-    transfer = by_dev.get(key)
-    if transfer is None:
-        transfer = _PinnedTransfer(device)
-        by_dev[key] = transfer
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    resolved = torch.device("cuda", dev_idx)
+    stream_handle = torch.cuda.current_stream(resolved).cuda_stream
+    cache_key = (dev_idx, stream_handle)
+    evicted = None
+    with _PIN_LOCK:
+        transfer = _PIN_TRANSFERS.get(cache_key)
+        if transfer is not None:
+            _PIN_TRANSFERS.move_to_end(cache_key)
+        else:
+            transfer = _PinnedTransfer(resolved)
+            _PIN_TRANSFERS[cache_key] = transfer
+            if len(_PIN_TRANSFERS) > _MAX_PIN_TRANSFERS:
+                _, evicted = _PIN_TRANSFERS.popitem(last=False)
+    if evicted is not None:
+        evicted.sync_all()
     return transfer.to_device(arrays, slot)
 
 
@@ -85,7 +110,12 @@ def _is_normalize_module(mod):
 
 def _can_use_unpadded_xlmr(model, device, packed):
     """Return True when model can run through the unpadded varlen FlashAttention-2 XLM-R path."""
-    if not packed or torch.device(device).type != "cuda" or torch.is_grad_enabled():
+    dev = torch.device(device)
+    if not packed or dev.type != "cuda" or torch.is_grad_enabled() or not torch.cuda.is_available():
+        return False
+    if dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(dev)[0] < 8:
         return False
     if _get_flash_varlen_qkvpacked() is None:
         return False
@@ -117,40 +147,56 @@ def _can_use_unpadded_xlmr(model, device, packed):
     enc = getattr(auto, "encoder", None)
     if emb is None or enc is None or not getattr(enc, "layer", None):
         return False
-    if getattr(emb, "project_in", None) is not None:
+    if getattr(emb, "project_in", None) is not None or not isinstance(getattr(emb, "padding_idx", None), int):
         return False
-    if emb.word_embeddings.weight.dtype not in (torch.float16, torch.bfloat16):
+    w_dtype = emb.word_embeddings.weight.dtype
+    w_dev = emb.word_embeddings.weight.device
+    if w_dtype not in (torch.float16, torch.bfloat16) or (w_dev.type == "cuda" and w_dev != dev):
         return False
     for layer in enc.layer:
         self_attn = getattr(getattr(layer, "attention", None), "self", None)
         if self_attn is None:
             return False
-        if not (
-            isinstance(getattr(self_attn, "query", None), torch.nn.Linear)
-            and isinstance(getattr(self_attn, "key", None), torch.nn.Linear)
-            and isinstance(getattr(self_attn, "value", None), torch.nn.Linear)
-        ):
+        head_size = getattr(self_attn, "attention_head_size", 0)
+        if not (0 < head_size <= 256):
             return False
-        if getattr(self_attn, "attention_head_size", 0) > 256:
-            return False
+        attn_out = getattr(getattr(layer, "attention", None), "output", None)
+        inter = getattr(layer, "intermediate", None)
+        out_mod = getattr(layer, "output", None)
+        linears = (
+            getattr(self_attn, "query", None),
+            getattr(self_attn, "key", None),
+            getattr(self_attn, "value", None),
+            getattr(attn_out, "dense", None),
+            getattr(inter, "dense", None),
+            getattr(out_mod, "dense", None),
+        )
+        for lin in linears:
+            if type(lin) is not torch.nn.Linear or lin.weight.dtype != w_dtype or lin.weight.device != w_dev:
+                return False
     return True
+
+
+def _tensor_sig(t):
+    if t is None:
+        return None
+    return (t._version, t.data_ptr(), t.dtype, t.device, tuple(t.shape))
 
 
 def _fused_qkv(self_attn):
     """Return cached fused (w_qkv, b_qkv) for XLMRobertaSelfAttention, invalidated on any weight change."""
     qw, kw, vw = self_attn.query.weight, self_attn.key.weight, self_attn.value.weight
     qb, kb, vb = self_attn.query.bias, self_attn.key.bias, self_attn.value.bias
-    key = (
-        qw._version, kw._version, vw._version,
-        qw.data_ptr(), kw.data_ptr(), vw.data_ptr(),
-        qw.dtype, qw.device,
-        None if qb is None else (qb._version, qb.data_ptr()),
-        None if kb is None else (kb._version, kb.data_ptr()),
-        None if vb is None else (vb._version, vb.data_ptr()),
-    )
-    cached = getattr(self_attn, "_ror_fused_qkv", None)
-    if cached is not None and cached[0] == key:
-        return cached[1], cached[2]
+    key = tuple(_tensor_sig(t) for t in (qw, kw, vw, qb, kb, vb))
+    cached_key = getattr(self_attn, "_ror_fused_qkv_key", None)
+    cached_w = getattr(self_attn, "_ror_fused_qkv_w", None)
+    if (
+        cached_key == key
+        and cached_w is not None
+        and cached_w.device == qw.device
+        and cached_w.dtype == qw.dtype
+    ):
+        return cached_w, getattr(self_attn, "_ror_fused_qkv_b", None)
     w_qkv = torch.cat((qw, kw, vw), dim=0)
     if qb is None and kb is None and vb is None:
         b_qkv = None
@@ -163,7 +209,13 @@ def _fused_qkv(self_attn):
             ),
             dim=0,
         )
-    self_attn._ror_fused_qkv = (key, w_qkv, b_qkv)
+    if "_ror_fused_qkv_w" in self_attn._buffers:
+        self_attn._ror_fused_qkv_w = w_qkv
+        self_attn._ror_fused_qkv_b = b_qkv
+    else:
+        self_attn.register_buffer("_ror_fused_qkv_w", w_qkv, persistent=False)
+        self_attn.register_buffer("_ror_fused_qkv_b", b_qkv, persistent=False)
+    self_attn._ror_fused_qkv_key = key
     return w_qkv, b_qkv
 
 

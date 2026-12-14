@@ -350,6 +350,9 @@ def test_can_use_unpadded_xlmr_guards(monkeypatch):
     cuda = torch.device("cuda")
     cpu = torch.device("cpu")
     monkeypatch.setattr(interaction_encoder, "_get_flash_varlen_qkvpacked", lambda: _reference_varlen_qkvpacked_sdpa)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (9, 0))
 
     with torch.no_grad():
         fp16_model = _build_model(num_layers=2, hidden_size=16, num_heads=2, dtype=torch.float16)
@@ -386,6 +389,26 @@ def test_can_use_unpadded_xlmr_guards(monkeypatch):
         assert _can_use_unpadded_xlmr(fp16_model, cuda, packed=True) is True
         assert _can_use_unpadded_xlmr(bf16_model, cuda, packed=True) is True
         assert _can_use_unpadded_xlmr(norm_model, cuda, packed=True) is True
+
+        # Pre-Ampere (< SM80, e.g. Turing T4 SM75) is rejected.
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (7, 5))
+        assert _can_use_unpadded_xlmr(fp16_model, cuda, packed=True) is False
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 0))
+        assert _can_use_unpadded_xlmr(fp16_model, cuda, packed=True) is True
+
+        # Subclasses of nn.Linear (such as LoRA or quantized linears) and padding_idx=None are rejected.
+        class _SubLinear(nn.Linear):
+            pass
+
+        orig_q = fp16_model[0].auto_model.encoder.layer[0].attention.self.query
+        fp16_model[0].auto_model.encoder.layer[0].attention.self.query = _SubLinear(16, 16, dtype=torch.float16)
+        assert _can_use_unpadded_xlmr(fp16_model, cuda, packed=True) is False
+        fp16_model[0].auto_model.encoder.layer[0].attention.self.query = orig_q
+
+        orig_pad = fp16_model[0].auto_model.embeddings.padding_idx
+        fp16_model[0].auto_model.embeddings.padding_idx = None
+        assert _can_use_unpadded_xlmr(fp16_model, cuda, packed=True) is False
+        fp16_model[0].auto_model.embeddings.padding_idx = orig_pad
 
         assert _can_use_unpadded_xlmr(fp16_model, cuda, packed=False) is False
         assert _can_use_unpadded_xlmr(fp16_model, cpu, packed=True) is False

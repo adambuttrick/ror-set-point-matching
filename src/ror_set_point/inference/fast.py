@@ -52,6 +52,103 @@ def verify_bundle(folder, records, *, allow_new_records=False):
     return manifest, actual_records_sha
 
 
+def ensure_fast_cache(records_dir, model_dir, cache, *, allow_new_records=False, quantize_index=False, device="cuda"):
+    """Validate or build a projected --fast-cache file, skipping SetModel and LexicalIndex."""
+    from safetensors import safe_open
+    from .interaction import (
+        PROJECTED_CACHE_SCHEMA,
+        SCHEMA,
+        SCHEMA_V3,
+        InteractionIndex,
+        InteractionScorer,
+        _index_key,
+        _metadata_matches,
+    )
+    from .retriever import Retriever
+
+    folder = Path(model_dir)
+    manifest, actual_records_sha = verify_bundle(folder, records_dir, allow_new_records=allow_new_records)
+    scorer_path = folder / "scorer.safetensors"
+    scorer_sha = manifest["sha256"]["scorer.safetensors"]
+    with safe_open(scorer_path, framework="pt", device="cpu") as f:
+        s_meta = f.metadata() or {}
+        if s_meta.get("schema") not in (SCHEMA, SCHEMA_V3):
+            raise ValueError("incompatible interaction checkpoint")
+        query_tokens = int(s_meta.get("query_tokens", 48))
+        record_tokens = int(s_meta.get("record_tokens", 48))
+        align_k = int(s_meta.get("align_k", 8))
+        align_dense_k = int(s_meta.get("align_dense_k", 6))
+
+    target_dev = torch.device(device)
+    e5_packed = target_dev.type == "cuda" and os.environ.get("ROR_E5_PACKED", "0") == "1"
+    cache_path = Path(cache)
+    req_keys = {"retriever_vectors", "vec", "ids", "idf", "projected_slots", "projected_tokens"}
+    if quantize_index:
+        req_keys |= {"vec_scale", "projected_tokens_scale"}
+
+    rows = load_records(records_dir)
+    if cache_path.is_file():
+        try:
+            with safe_open(cache_path, framework="pt", device="cpu") as cf:
+                c_meta = cf.metadata() or {}
+                c_keys = set(cf.keys())
+        except Exception:
+            c_meta, c_keys = {}, set()
+        if req_keys.issubset(c_keys) and c_meta.get("schema") == PROJECTED_CACHE_SCHEMA:
+            r_cpu = Retriever(
+                str(folder / "retriever"),
+                records_dir,
+                device="cpu",
+                rows=rows,
+                records_sha=actual_records_sha,
+                skip_encode=True,
+            )
+            proj_key = {
+                "schema": PROJECTED_CACHE_SCHEMA,
+                "records": actual_records_sha,
+                "weights": r_cpu.weights_sha,
+                "scorer": scorer_sha,
+                "record_tokens": str(record_tokens),
+                "quantize": "1" if quantize_index else "0",
+            }
+            if e5_packed:
+                proj_key["e5_packed"] = "1"
+            if c_meta == proj_key:
+                return False
+
+    r = Retriever(
+        str(folder / "retriever"),
+        records_dir,
+        device=target_dev,
+        rows=rows,
+        records_sha=actual_records_sha,
+        skip_encode=True,
+    )
+    expected = _index_key(actual_records_sha, r.weights_sha, query_tokens, record_tokens, align_k, align_dense_k)
+    if not _metadata_matches(s_meta, expected, allow_new_records=allow_new_records):
+        raise ValueError("incompatible interaction checkpoint")
+    with safe_open(scorer_path, framework="pt", device="cpu") as f:
+        scorer = InteractionScorer(table=None, align_k=align_k, align_dense_k=align_dense_k, compile=False)
+        scorer.load_state_dict({k: f.get_tensor(k) for k in f.keys()})
+    scorer.to(r.device).eval().requires_grad_(False)
+    stub_matcher = type("_PrewarmMatcher", (), {"retriever": r, "lexical": None, "k": 32, "lexical_k": 10, "cap": 42})()
+    InteractionIndex(
+        stub_matcher,
+        records_dir,
+        cache_path,
+        scorer=scorer,
+        rows=rows,
+        records_sha=actual_records_sha,
+        scorer_sha=scorer_sha,
+        quantize=quantize_index,
+        query_tokens=query_tokens,
+        record_tokens=record_tokens,
+        align_k=align_k,
+        align_dense_k=align_dense_k,
+    )
+    return True
+
+
 class FastMatcher:
     """Match strings with the reviewer trained on hard examples from institution folds."""
 

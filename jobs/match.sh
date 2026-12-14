@@ -87,16 +87,14 @@ if [ "$n_gpus" -gt 1 ] || [ "$PROCS_PER_GPU" -gt 1 ]; then
             fast_cache_arg=${fast_cache_arg:-$WORK/fast_index.safetensors}
             args+=(--fast-cache "$fast_cache_arg")
         fi
-        if [ -n "$fast_cache_arg" ]; then
+        if [ -n "$fast_cache_arg" ] && [ ! -s "$OUT" ]; then
             mkdir -p "$(dirname "$fast_cache_arg")"
-            first_gpu=${CUDA_VISIBLE_DEVICES:-0}
-            first_gpu=${first_gpu%%,*}
+            first_gpu=$(awk -F',' '{gsub(/^[[:space:]]+|[[:space:]]+$/,"",$1); print ($1=="" ? "0" : $1)}' <<< "${CUDA_VISIBLE_DEVICES:-0}")
             run env CUDA_VISIBLE_DEVICES="$first_gpu" "$PY" -c '
 import sys
-from ror_set_point.inference.fast import FastMatcher
+from ror_set_point.inference.fast import ensure_fast_cache
 records, model, cache, allow, quant = sys.argv[1:6]
-FastMatcher(records, model, device="cuda", compile=False, fast_cache=cache,
-            allow_new_records=allow == "1", quantize_index=quant == "1")
+ensure_fast_cache(records, model, cache, allow_new_records=allow == "1", quantize_index=quant == "1")
 ' "$RECORDS" "$FAST" "$fast_cache_arg" "$prewarm_allow" "$prewarm_quantize"
         fi
     elif [ "$MODE" != answer ]; then
@@ -108,6 +106,7 @@ FastMatcher(records, model, device="cuda", compile=False, fast_cache=cache,
         --partition "${PARTITION:-hash}" \
         --input "$INPUT" --out "$OUT" --work "$WORK/parts" --python "$PY" -- "${args[@]}"
 else
+    [ ! -e "$OUT.parts/plan.json" ] || die "$OUT.parts/plan.json exists from a sharded run; resume with the original GPU count and PROCS_PER_GPU, or remove $OUT.parts"
     if [ -n "${FAST:-}" ]; then
         if [ "$has_fast_cache_flag" = 0 ] && [ -n "$fast_cache_arg" ]; then
             mkdir -p "$(dirname "$fast_cache_arg")"

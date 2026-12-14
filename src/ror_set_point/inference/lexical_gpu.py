@@ -12,11 +12,9 @@ if TYPE_CHECKING:
     from .lexical import LexicalIndex
 
 SHORT_CAP = 16
-DEFAULT_BATCH_QUERIES = 512
-CUDA_PAIR_BUDGET = 4_000_000
+DEFAULT_BATCH_QUERIES = 2048
+CUDA_PAIR_BUDGET = 2_000_000
 CPU_PAIR_BUDGET = 250_000
-CUDA_DENSE_WIN_BYTES = 536_870_912
-CPU_DENSE_WIN_BYTES = 33_554_432
 _INT32_MAX = 0x7FFFFFFF
 
 # Python 3.12+ sum() uses Neumaier compensated float summation; older versions use plain left-to-right addition.
@@ -52,9 +50,12 @@ class GpuLexicalScreener:
         dense_window_bytes: int | None = None,
     ):
         self.index = index
-        self.device = torch.device(device)
-        if self.device.type not in ("cuda", "cpu"):
-            raise ValueError(f"GpuLexicalScreener requires float64 support (cuda or cpu), got {self.device}")
+        dev = torch.device(device)
+        if dev.type not in ("cuda", "cpu"):
+            raise ValueError(f"GpuLexicalScreener requires float64 support (cuda or cpu), got {dev}")
+        if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+            dev = torch.device("cuda", torch.cuda.current_device())
+        self.device = dev
         if batch_queries < 1:
             raise ValueError("batch_queries must be >= 1")
         self.batch_queries = int(batch_queries)
@@ -62,8 +63,7 @@ class GpuLexicalScreener:
         self.pair_budget = default_budget if pair_budget is None else int(pair_budget)
         if self.pair_budget < 1:
             raise ValueError("pair_budget must be >= 1")
-        default_dense = CUDA_DENSE_WIN_BYTES if self.device.type == "cuda" else CPU_DENSE_WIN_BYTES
-        self.dense_window_bytes = default_dense if dense_window_bytes is None else max(0, int(dense_window_bytes))
+        self.dense_window_bytes = 0 if dense_window_bytes is None else max(0, int(dense_window_bytes))
 
         self.n_records = len(getattr(index, "ror_ids", ()))
         if not index.can_use_gpu() or not hasattr(index, "vocab"):

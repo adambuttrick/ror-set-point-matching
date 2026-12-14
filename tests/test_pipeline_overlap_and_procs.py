@@ -250,8 +250,20 @@ def test_match_dispatch_overlapped_only_when_cuda_packed_and_multi_block(monkeyp
     events = []
 
     class _FakeStream:
-        def __init__(self, device=None):
+        def __init__(self, device=None, name="s1"):
+            self.device = torch.device("cuda", device) if isinstance(device, int) else device
+            self.name = name
             events.append(("Stream", device))
+
+        def wait_stream(self, other):
+            events.append(("wait_stream", self.name, getattr(other, "name", None)))
+
+        def synchronize(self):
+            events.append(("synchronize", self.name))
+
+    caller_fake = _FakeStream.__new__(_FakeStream)
+    caller_fake.device = cuda_dev
+    caller_fake.name = "caller"
 
     @contextlib.contextmanager
     def _fake_stream_ctx(s):
@@ -265,6 +277,7 @@ def test_match_dispatch_overlapped_only_when_cuda_packed_and_multi_block(monkeyp
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda d=None: caller_fake)
     monkeypatch.setattr(torch.cuda, "set_device", _fake_set_device)
     monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
@@ -287,13 +300,22 @@ def test_match_dispatch_overlapped_only_when_cuda_packed_and_multi_block(monkeyp
     assert len(out_small) == 10
     assert events == []
 
-    # Multi-block (> 5120): enters two-stream producer thread on CUDA stream.
+    # Multi-block (> 5120): enters two-stream producer thread on CUDA stream and syncs entry/exit.
     big = [f"q{i}" for i in range(5125)]
     out_big = engine.match(big, benefit=benefit)
     assert len(out_big) == 5125
     assert ("set_device", 0) in events
     assert ("Stream", 0) in events
+    assert ("wait_stream", "s1", "caller") in events
+    assert ("wait_stream", "caller", "s1") in events
     assert ("stream_ctx", "_FakeStream") in events
+
+    # Second multi-block call on same engine REUSES cached self._stage1_stream (no new Stream allocation!).
+    events.clear()
+    assert engine.match(big, benefit=benefit) == out_big
+    assert ("Stream", 0) not in events
+    assert ("wait_stream", "s1", "caller") in events
+    assert ("wait_stream", "caller", "s1") in events
 
     # Also verify indexless torch.device("cuda") resolves current_device() without raising ValueError.
     events.clear()
@@ -924,9 +946,9 @@ if "--out" in sys.argv:
     assert res.returncode == 0, res.stderr
     calls = [json.loads(line) for line in invocations.read_text(encoding="utf-8").splitlines()]
     assert len(calls) == 2
-    # Call 0: single-GPU fast_cache prewarm.
+    # Call 0: single-GPU ensure_fast_cache prewarm.
     assert calls[0]["argv"][0] == "-c"
-    assert "FastMatcher" in calls[0]["argv"][1]
+    assert "ensure_fast_cache" in calls[0]["argv"][1]
     assert calls[0]["CUDA_VISIBLE_DEVICES"] == "0"
     assert calls[0]["RAYON_NUM_THREADS"] == expected_rayon
     # Call 1: shards.py invoked with --gpus 1 --procs-per-gpu 3 and budgeted --workers.
@@ -935,6 +957,29 @@ if "--out" in sys.argv:
     assert shard_argv[shard_argv.index("--gpus") + 1] == "1"
     assert shard_argv[shard_argv.index("--procs-per-gpu") + 1] == "3"
     assert shard_argv[shard_argv.index("--workers") + 1] == expected_workers
+
+    # Verify gpus() in jobs/lib.sh honors CUDA_VISIBLE_DEVICES masks (including whitespace and empty mask).
+    masked_2 = subprocess.check_output(
+        ["bash", "-c", f"source {str(repo / 'jobs/lib.sh')!r}; CUDA_VISIBLE_DEVICES=' 2 , 5 ' gpus"],
+        env=env,
+        text=True,
+    ).strip()
+    assert masked_2 == "2"
+    masked_0 = subprocess.check_output(
+        ["bash", "-c", f"source {str(repo / 'jobs/lib.sh')!r}; CUDA_VISIBLE_DEVICES='' gpus"],
+        env=env,
+        text=True,
+    ).strip()
+    assert masked_0 == "0"
+
+    # Resuming a sharded OUT.parts/plan.json with single-process PROCS_PER_GPU=1 fails fast instead of discarding shards.
+    parts_dir = Path(f"{out}.parts")
+    parts_dir.mkdir(exist_ok=True)
+    (parts_dir / "plan.json").write_text('{"gpus": 1, "procs_per_gpu": 2}', encoding="utf-8")
+    orphan_env = dict(env, PROCS_PER_GPU="1")
+    orphan = subprocess.run(["bash", str(repo / "jobs" / "match.sh")], env=orphan_env, capture_output=True, text=True)
+    assert orphan.returncode != 0 and "plan.json exists from a sharded run" in orphan.stderr
+    shutil.rmtree(parts_dir)
 
     # Invalid PROCS_PER_GPU fails cleanly.
     bad_env = dict(env, PROCS_PER_GPU="0")
