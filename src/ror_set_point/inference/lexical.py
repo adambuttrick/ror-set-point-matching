@@ -156,6 +156,10 @@ def _index_part(args):
     return [_index.top_indices(s, k, window_bits=bits) for s in texts]
 
 
+def _tokenize_part(texts):
+    return [_index.tokenize_query(s) for s in texts]
+
+
 class LexicalIndex:
     def __init__(self, records):
         """records: a records folder or iterable of record dicts. The index holds the names, acronyms and places of
@@ -182,6 +186,16 @@ class LexicalIndex:
                 if len(x) >= 2:
                     self.acr[x].add(n)
         self.screen_arrays(vocab)
+        self._gpu_screeners = {}
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_gpu_screeners", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._gpu_screeners = {}
 
     def screen_arrays(self, vocab):
         """The arrays of screen(): the tokens of each variant, the IDF and document frequency of each token, the
@@ -369,6 +383,48 @@ class LexicalIndex:
         """As submit, returning offsets into ror_ids for consumers sharing the record order."""
         tasks = ((texts[i:i + chunk], k) for i in range(0, len(texts), chunk))
         return itertools.chain.from_iterable(pool.imap(_index_part, tasks))
+
+    def tokenize_query(self, s):
+        """Return (s, low, win_ids) with deduplicated vocab token IDs for each non-empty segment window."""
+        tok = self.tok
+        vocab_get = self.vocab.get
+        low = tok.fold(s).lower()
+        tok_tokens = tok.tokens
+        win_ids = []
+        for win in segments(s):
+            ids = [tid for w in dict.fromkeys(tok_tokens(win)) if (tid := vocab_get(w)) is not None]
+            if ids:
+                win_ids.append(ids)
+        return s, low, win_ids
+
+    def submit_tokenized(self, texts, pool, chunk=256):
+        """Tokenize texts across pool workers, returning an ordered iterator of (s, low, win_ids)."""
+        tasks = (texts[i:i + chunk] for i in range(0, len(texts), chunk))
+        return itertools.chain.from_iterable(pool.imap(_tokenize_part, tasks))
+
+    def can_use_gpu(self, device=None):
+        """True when default ranking applies and, if given, device is CUDA."""
+        if getattr(self.ranked, "__func__", None) is not LexicalIndex.ranked:
+            return False
+        if device is not None:
+            import torch
+            return torch.device(device).type == "cuda"
+        return True
+
+    def gpu_screener(self, device):
+        """Return a cached GpuLexicalScreener resident on device."""
+        import torch
+        from .lexical_gpu import GpuLexicalScreener
+
+        dev = torch.device(device)
+        if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+            dev = torch.device("cuda", torch.cuda.current_device())
+        screeners = self.__dict__.setdefault("_gpu_screeners", {})
+        screener = screeners.get(dev)
+        if screener is None:
+            screener = GpuLexicalScreener(self, dev)
+            screeners[dev] = screener
+        return screener
 
 
 class _FrozenPool:
