@@ -1,9 +1,19 @@
 import torch
 
-from ror_set_point.inference.interaction_features import interaction_features
+from ror_set_point.inference.interaction import _quantize_int8
+from ror_set_point.inference.interaction_features import (
+    F_DENSE_RANK,
+    F_DENSE_RR,
+    F_LEX_RANK,
+    F_LEX_RR,
+    F_POOLED,
+    F_REC_EXACT_IDF,
+    interaction_features,
+)
 
 
 def test_bidirectional_coverage_and_competing_mentions():
+    assert (F_POOLED, F_DENSE_RANK, F_DENSE_RR, F_LEX_RANK, F_LEX_RR, F_REC_EXACT_IDF) == (0, 1, 2, 3, 4, 32)
     # Two organizations share token 1. Each explains a different part of the query.
     qids = torch.tensor([[0, 1, 2, -1]])
     rids = torch.tensor([[1, 2, -1], [0, 1, -1]])
@@ -55,16 +65,43 @@ def test_tied_maxima_and_repeated_tokens_do_not_double_count_matches():
     assert (result[:, 44] == .5).all()
 
 
-def test_pooled_leader_uses_dense_rank_even_when_columns_move():
+def test_pooled_leader_uses_dense_then_lexical_rank_even_when_columns_move():
     qids = torch.tensor([[0, 1]])
     rids = torch.tensor([[0], [1]])
     vectors = torch.eye(2)
     idx = torch.tensor([[1, 0]])
     args = (vectors[qids], qids, vectors[rids], rids)
-    def features(index):
-        return interaction_features(*args, index, torch.ones_like(index), index, index, torch.ones(2))
 
-    out = features(idx)
-    torch.testing.assert_close(out, features(idx.flip(1)).flip(1))
+    def features(index, ranks, lex):
+        return interaction_features(*args, index, torch.ones_like(index), ranks, lex, torch.ones(2))
+
+    out = features(idx, idx, idx)
+    torch.testing.assert_close(out, features(idx.flip(1), idx.flip(1), idx.flip(1)).flip(1))
     torch.testing.assert_close(out[0, :, 45], torch.tensor([.5, 0.]))
-    assert features(idx[:, :0]).shape == (1, 0, 48)
+    # Two lexical-only hits tied in pooled score and dense rank=32 break ties by lexical rank.
+    ranks = torch.tensor([[32, 32]])
+    lex = torch.tensor([[2, 1]])
+    lex_tied = features(idx, ranks, lex)
+    torch.testing.assert_close(lex_tied, features(idx.flip(1), ranks, lex.flip(1)).flip(1))
+    torch.testing.assert_close(lex_tied[0, :, 45], torch.tensor([.5, 0.]))
+    assert features(idx[:, :0], idx[:, :0], idx[:, :0]).shape == (1, 0, 48)
+
+
+def test_asymmetric_token_limits_and_quantized_rvec():
+    torch.manual_seed(9)
+    qvec = torch.nn.functional.normalize(torch.randn(2, 96, 128), dim=-1)
+    rvec = torch.nn.functional.normalize(torch.randn(5, 64, 128), dim=-1)
+    qids = torch.randint(0, 20, (2, 96), dtype=torch.int32)
+    qids[:, 50:] = -1
+    rids = torch.randint(0, 20, (5, 64), dtype=torch.int32)
+    rids[:, 40:] = -1
+    idx = torch.tensor([[0, 1, 2, -1], [3, 4, 0, 1]])
+    scores = torch.tensor([[.8, .6, .4, 0.], [.9, .7, .5, .3]])
+    ranks = torch.tensor([[0, 1, 2, 32], [0, 1, 2, 3]])
+    lex = torch.tensor([[10, 0, 10, 10], [0, 10, 1, 10]])
+    idf = torch.linspace(1., 3., 20)
+    exact = interaction_features(qvec, qids, rvec, rids, idx, scores, ranks, lex, idf)
+    rvec_q, rvec_scale = _quantize_int8(rvec)
+    quant = interaction_features(qvec, qids, rvec_q, rids, idx, scores, ranks, lex, idf, rvec_scale=rvec_scale)
+    assert exact.shape == (2, 4, 48) and exact.isfinite().all()
+    torch.testing.assert_close(quant, exact, atol=0.03, rtol=0.03)

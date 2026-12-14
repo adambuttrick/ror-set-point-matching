@@ -6,7 +6,7 @@ from pathlib import Path
 from institution_dataset import conflicting_labels
 from institution_examples import validate_example
 from institution_folds import checked
-from institution_replay import sample
+from ror_set_point.common.sampling import sample_replay_arms as sample
 from replay_inputs import MANIFEST_SHA
 from ror_set_point.common.exclusions import held_out_records
 from ror_set_point.common.io import read_jsonl, sha256, write_jsonl, write_manifest

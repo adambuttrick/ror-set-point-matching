@@ -5,6 +5,7 @@ This document tells how to match affiliation strings to ROR records with the tra
 | Module | Content |
 |---|---|
 | `lexical.py` | Finds records whose names or acronyms occur in the string |
+| `lexical_gpu.py` | Runs bit-identical lexical candidate screening on CUDA or CPU tensors |
 | `retriever.py` | Finds records with the highest dot product. Use its command line to search or to build record vectors |
 | `set_model.py` | Estimates the probability of a match for each candidate |
 | `match.py` | The full matcher and the command line for both matchers |
@@ -24,28 +25,58 @@ uv run hf download adambuttrick/ror-set-point-matching-train-validation-test --r
 uv run hf download adambuttrick/ror-set-point-matching-fast --local-dir fast \
     --exclude "training_data/*" "evaluation/*"
 uv run python -m ror_set_point.inference.match run --fast fast \
-    --records dataset/data/ror_records --input strings.txt --out answers.jsonl --workers 21
+    --records dataset/data/ror_records --fast-cache fast_index.safetensors \
+    --input strings.txt --out answers.jsonl --workers 21
 ```
 
-Keep all the model files in the same folder structure. The loader checks their SHA-256 hashes and the exact ROR v2.14 registry file. Use the dataset's `train.jsonl` in `data/ror_records`. A new export or a compressed copy has a different hash.
+Keep all the model files in the same folder structure. The loader checks their SHA-256 hashes and hashes the decompressed bytes of the records file. A compressed `records.jsonl.gz` from `jobs/ror_data.sh` matches `train.jsonl` automatically when the records are identical. To run the fast matcher against a newer ROR release such as v2.15 or later, pass `--allow-new-records`.
 
-The fast matcher uses the retriever and set model from the strict institution split. It builds the record index in memory at startup. The scorer reuses the query vectors from retrieval and compares individual tokens in each string and record.
+The fast matcher uses the retriever and set model from the strict institution split. During startup, `FastMatcher` streams record projections in chunks in a single E5 pass without keeping unprojected layer-8 states in memory. Pass `--fast-cache fast_index.safetensors` to save the 2.76 GiB pre-projected record index so warm runs skip E5 record encoding. The scorer reuses the query vectors from retrieval and compares individual tokens in each string and record.
 
-The matcher selects the top four candidates if the second-highest score is below 0.1. Otherwise, it selects the top eight. It adds any other candidate with a score of at least 0.5. It shuffles this list before the reviewer reads it with the string. The reviewer returns each record with a final score of at least 0.4377.
+The matcher selects the top four candidates if the second-highest score is below 0.1. Otherwise, it selects the top eight. It adds any other candidate with a score of at least 0.5. It shuffles this list before the reviewer reads it with the string. By default, `FastMatcher` applies an exact decision-preserving monotone Platt shift (`a = 1.0`, `b = 0.25055`) that maps the 0.4377 reviewer cutoff to `p >= 0.5` without changing any binary match decision. Pass `--raw-fast-scores` to emit the unshifted reviewer sigmoids at the 0.4377 cutoff. Routers using the v2 schema (`review-benefit-v2`) can also store full out-of-fold Platt parameters `(a, b)`.
 
-The output has the same fields as the full matcher. Here `p` contains scores from the reviewer. Do not use these values as calibrated probabilities. An empty list means no candidate passed the cutoff.
+The output has the same fields as the full matcher. Because the default v1 bundle shifts the cutoff without re-fitting the slope, do not use default v1 values of `p` as out-of-fold calibrated probabilities. An empty list means no candidate passed the cutoff.
 
-Use `--fast` only with `run`. Omit `--retriever`, `--set-model` and `--record-vectors`. Keep the default seed, candidate limits and batch settings. You can set `--chunk-size`, `--workers` and the input field names. Use a new output file if you change models.
+Use `--fast` only with `run`. Omit `--retriever`, `--set-model` and `--record-vectors`, and keep the default `--k`, `--lexical-k`, `--cap` and `--seed`. Batch flags (`--batch-tokens` and `--batch-size`), `--chunk-size`, `--workers`, `--dedup-cache`, `--fp8` and the input field names all work with `--fast`. Use a new output file if you change models.
+
+| Option | Effect |
+|---|---|
+| `--fast-cache PATH` | Save or load the 2.76 GiB pre-projected record index (`1.56 GiB` with `--quantize-index`) so warm runs skip E5 record encoding (`--fast` only) |
+| `--quantize-index` | Store record token vectors and projected tokens in symmetric int8, reducing resident GPU memory to 2.70 GiB (`3.85 GiB` startup peak) while matching the `1,564` exact, `2,876` TP (`2,875` standalone single-pass), and `97` FP unseen-validation counts (`--fast` only) |
+| `--allow-new-records` | Allow a records folder whose decompressed hash differs from the fast model's registry, such as ROR v2.15 or later (`--fast` only) |
+| `--raw-fast-scores` | Emit unshifted reviewer sigmoids at the 0.4377 cutoff instead of the default `p >= 0.5` shift (`--fast` only) |
+| `--fp8` | Experimental dynamic rowwise FP8 for encoder linear layers on Hopper SM90+ GPUs (slower than default `bf16` on 768-wide `mmBERT-base` and 2 exact-match hits lower on unseen validation) |
+| `--dedup-cache N` | Cache up to `N` distinct strings across chunks in a bounded LRU cache (default `200000`, `0` turns it off) |
+| `--batch-tokens N` | Token limit per packed batch on CUDA with `flash-attn` (default `65536`, supported in full and fast modes) |
+| `--batch-size N` | Strings per padded batch on CPU, MPS or non-ModernBERT encoders (default `32`, supported in full and fast modes) |
 
 ### Python example
 
-Keep one matcher and one worker pool for all input batches. This avoids rebuilding the record index for each batch.
+Fork the lexical worker pool before loading CUDA models, and keep one matcher and one worker pool for all input batches. Pass `fast_cache` to reuse the pre-projected record index across runs. When you call `matcher.match` on CUDA without a worker pool and with `workers=1`, `FastMatcher` automatically uses `GpuLexicalScreener` (`73.6 MiB` VRAM, bit-identical to `LexicalIndex.top_indices`), which raised single-process 10,000-string throughput on an H200 from `846` to `1,810` strings per second (`2.14×`).
+
+| Environment variable | Default | Effect |
+|---|---|---|
+| `ROR_OVERLAP_STAGES` | `1` | Overlap Stage 1 scoring on a dedicated CUDA stream with Stage 2 shortlist review when matching more than `5,120` distinct strings. Set `0` to run stages serially |
+| `ROR_STAGE1_CHUNK` | auto | Stage 1 feature and scorer batch size (`4096` with at least `24 GiB` free CUDA memory, `2048` with at least `12 GiB`, `512` otherwise; halved to `2048` and `1024` when `query_tokens` or `record_tokens` exceeds `48`) |
+| `ROR_GPU_LEXICAL` | `auto` | Use `GpuLexicalScreener` on CUDA when no CPU worker pool is active. Set `1` to force GPU lexical screening or `0` to force CPU lexical screening |
+| `ROR_E5_PACKED` | `0` | Set `1` to encode E5 passages and queries with unpadded FlashAttention-2 (`18.5 s` vs `42.6 s` cold 143,284-record index build on H200; shifts `2` boundary exact hits on unseen validation relative to frozen padded fp16 checkpoints) |
 
 ```python
+from ror_set_point.common.records import load_records
 from ror_set_point.inference.fast import FastMatcher
+from ror_set_point.inference.lexical import LexicalIndex
 
-matcher = FastMatcher("dataset/data/ror_records", "fast", device="cuda")
-with matcher.lexical.pool(21) as pool:
+rows = load_records("dataset/data/ror_records")
+lexical = LexicalIndex(rows)
+with lexical.pool(21) as pool:
+    matcher = FastMatcher(
+        "dataset/data/ror_records",
+        "fast",
+        device="cuda",
+        fast_cache="fast_index.safetensors",
+        lexical=lexical,
+        records_rows=rows,
+    )
     answers = matcher.match(["University of Tokyo, Japan", "No affiliation"], pool=pool)
 ```
 
@@ -97,9 +128,9 @@ uv run python -m ror_set_point.inference.retriever --model adambuttrick/ror-set-
 
 `match` reads the input in chunks of 100,000 rows (`--chunk-size`). With more than one worker, the lexical index runs while the retriever searches. Then it adds the rows of the chunk to `--out` and writes them to the disk. The rows keep the order of the input. Thus the memory does not grow with the input, and a run that stops keeps the chunks that it finished. After each chunk, `match` gives the number of rows done and the speed.
 
-Both matchers process each distinct string once per chunk. All copies in that chunk get the same answer. A string that comes again in a later chunk is done again. If a large file has many copies of the same strings, remove the copies before the run.
+Both matchers deduplicate strings within each chunk and keep a bounded cross-chunk LRU cache of distinct strings (`--dedup-cache`, default `200000`; set `0` to turn it off). Repeated strings within a chunk or still in the cache reuse their previous answer without re-running the models. The matcher scores a string again only after the cache evicts it.
 
-The `--workers` processes of the lexical index start one time, before the first chunk, and do all the chunks.
+The `--workers` processes of the lexical index fork once before PyTorch models or CUDA initialize, then handle all chunks.
 
 `match` does not write over a file that exists. When a run stops, give the same command again with `--resume`. It keeps the complete rows of `--out`, removes a part of a row at the end, and continues from the next row of the input. Use the same input, model and chunk size. This keeps the batch boundaries unchanged. `--resume` needs an `--out` that is not gzip. `--chunk-size` and `--resume` work in the three modes.
 
@@ -158,9 +189,11 @@ Both matchers used the same strict retriever, one H200 and 21 lexical workers. E
 | [Validation job](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/blob/main/evaluation/validation-check.json) | 640 | 3,257 | 5.09× |
 | [Test job](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/blob/main/evaluation/timing.json) | 623 | 3,139 | 5.03× |
 
-The times include lexical search, retrieval, scoring and JSON output in memory. They exclude startup, indexing and disk access. Speed depends on string length, hardware and the number of candidates. Use the [validation job](jobs.md#check-the-fast-matcher) to repeat the measurement without running the tests.
+The times include lexical search, retrieval, scoring and JSON output in memory. They exclude startup, indexing and disk access. Both published jobs above measured warm throughput on 20,000 distinct stage-1 teacher strings against the serial baseline (`jobs/benchmark_match.py`). With the current integer-index pipeline, adaptive `4,096`-row Stage 1 chunking, and two-stream Stage 1 and Stage 2 overlap, repeating `jobs/institution_eval.sh` on one H200 measured `621` strings per second for `ror-set-point` and **`3,560` strings per second** (**5.73×**) for `ror-set-point-fast` while reproducing the exact frozen validation counts (`3,716` strings per second standalone at `--batch-tokens 65536` and `3,752` at `--batch-tokens 131072`; `3,690` standard and `4,080` diverse strings per second on a full-institution fast bundle).
 
-The fast matcher keeps token vectors for 143,284 records on the GPU. Loading can require more than 24 GB of GPU memory. We tested the fast model on an H200. The memory figures below apply only to the full matcher.
+Those 20,000 stage-1 teacher strings are mostly single-institution, so most receive a 4-candidate shortlist. Workloads with higher multi-institution ambiguity route more strings to the 8-candidate shortlist, which lowers throughput relative to single-institution slices. Speed also depends on string length, hardware and how often input strings repeat. Use the [validation job](jobs.md#check-the-fast-matcher) to repeat the measurement without running the tests.
+
+`FastMatcher` streams record projections in chunks during startup without keeping unprojected layer-8 states in memory. On an NVIDIA H200, `torch.cuda.max_memory_allocated()` measures **3.91 GiB** resident, `5.05 GiB` cold startup peak, and `8.47 GiB` runtime peak at `--batch-tokens 65536` (`7.53 GiB` with `ROR_OVERLAP_STAGES=0`, and `5.18 GiB` with both `ROR_STAGE1_CHUNK=512` and `ROR_OVERLAP_STAGES=0`). With `--quantize-index`, resident GPU memory drops to **2.70 GiB** with a `3.85 GiB` startup peak while matching the unseen-validation counts (`1,564` exact, `2,876` TP in `institution_eval` or `2,875` TP standalone single-pass, `97` FP). The fast matcher therefore runs comfortably on 12 GB to 24 GB Ampere and newer GPUs such as L4, verified on `l4x4`, A10G and RTX cards, as well as H200. Use `--fast-cache fast_index.safetensors` to write the 2.76 GiB pre-projected index, or 1.56 GiB quantized, to disk so warm runs load in `11.4` to `14.5 s` instead of `35` to `43 s` (`18.5 s` cold when `ROR_E5_PACKED=1`). On Hopper GPUs, `--fp8` is available as an experimental flag, though default compiled `bf16` is both faster and slightly more accurate on 768-wide `mmBERT-base` (`3,387` vs `2,654` strings per second and `1,564` vs `1,562` exact hits on H200). The memory figures below apply only to the full matcher.
 
 ### Full matcher on CPU and GPU
 
@@ -197,11 +230,11 @@ The GPU memory is the peak of `torch.cuda.max_memory_allocated` (nvidia-smi show
 
 The size of the chunk does not change the speed from 10,000 rows. A large chunk uses more memory, and loses more work when a run stops. A chunk of 100,000 labeled strings (the default) takes about 2.7 minutes.
 
-At 618 strings each second, 100 million distinct strings take about 45 hours on 1 × H200. On a machine with 8 GPUs (h200x8 has 184 vCPU), split the input into 8 files. Run one `match` for each file, with its own GPU (`CUDA_VISIBLE_DEVICES`) and its own `--out`. This should take about 5.6 hours (not measured). On Hugging Face Jobs, `jobs/match.sh` does these steps on all the GPUs of the job ([jobs.md](jobs.md#several-gpus)).
+At 618 strings each second, 100 million distinct strings take about 45 hours on 1 × H200. On a machine with 8 GPUs (h200x8 has 184 vCPU), `jobs/shards.py` automates multi-GPU execution. By default (`--partition hash`), it routes identical strings to the same GPU shard so they share that shard's `--dedup-cache`, and restores the original input row order on join. On Hugging Face Jobs, `jobs/match.sh` runs `jobs/shards.py` across all GPUs of the job ([jobs.md](jobs.md#several-gpus)).
 
 The answers do not depend on the chunks, to within the noise of the GPU. On `openalex_sample` test, chunks of 7,000 rows and one chunk gave the same `ror_ids` for all 40,000 strings. The exact match, precision and recall were the same (90.8 / 96.3 / 93.2), and two values of `p` differed by 0.0001. On the 400,741 strings, chunks of 50,000 rows and one chunk gave the same `ror_ids` for each string. Only 20 values of `p` differed, by 0.0001. Two runs with the same chunks can also differ in this way, because the GPU does not always add numbers in the same order.
 
-The full matcher processes each distinct string once per chunk. If a string occurs several times, the matcher copies the answer to each occurrence. Larger chunks can save time if the input contains many repeated strings.
+Both matchers deduplicate each distinct string within a chunk and across chunks via `--dedup-cache` (default `200000`, `0` turns it off). Increasing `--dedup-cache` saves more work on repetitive corpora without needing huge chunks.
 
 ### The lexical index
 
@@ -234,13 +267,13 @@ The table gives the speed for the 46,904 strings, in strings each second. The H2
 
 Install the `gpu` extra (`uv sync --extra gpu`, Linux and Python 3.12). It adds flash-attn. The set model uses five steps to score each batch.
 
-1. The encoder runs in bf16.
+1. The encoder runs in bf16 (or fp16 on pre-Ampere CUDA GPUs).
 2. The inputs of a batch are one after the other in one sequence, with no padding. A batch holds up to 65,536 tokens (`--batch-tokens`). The longest inputs go first.
 3. flash-attention 2 runs on each input. The global layers (one in three) read the whole input. The other layers read a window of 128 tokens.
 4. The CPU makes the next batch while the GPU runs the current batch. One CPU core makes batches for about 120,000 strings each second.
 5. torch.compile fuses the norms and the feed-forward blocks. The first batch takes a few seconds more. Use `--no-compile` to turn it off.
 
-Without flash-attn, the set model runs in padded batches of `--batch-size` strings, in bf16 with bf16 autocast. A set model with an encoder that is not ModernBERT also runs in this way.
+Without flash-attn, the set model runs in padded batches of `--batch-size` strings, in bf16 with bf16 autocast (or fp16 on pre-Ampere CUDA GPUs). A set model with an encoder that is not ModernBERT also runs in this way.
 
 The speed on 1 × NVIDIA H200, for the 40,000 strings of `openalex_sample` test and their candidates. Each input has 1,547 tokens on average, and 0.41 TFLOP of useful work (the matrix products, and attention in each input). The bf16 peak of the H200 is 989 TFLOP/s. The time is from the strings and the candidate IDs to the scores, after a first batch.
 

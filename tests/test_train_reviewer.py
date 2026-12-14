@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from ror_set_point.inference.benefit import BenefitRouter
 from ror_set_point.inference.interaction import InteractionMatcher
 from ror_set_point.inference.match import order
 
@@ -62,3 +63,64 @@ def test_training_lists_mixed_widths_and_empty_sample(job):
     assert counts["candidates"] == 21 and counts["risky"] == 0
     rows, counts = job.training_lists(m, source, random.Random(1), keep=0.)
     assert rows == [] and counts["available"] == 4
+
+
+def test_train_reuses_prepared_stages_and_fits_oof_calibration(job, tmp_path, monkeypatch):
+    # Prepare 20 human rows so reserve_for_gate splits into both train and OOF calibration subsets.
+    human_texts = [f"affiliation {i}" for i in range(20)]
+    ix = torch.tensor([[0, 1, 2, 3]] * 20)
+    targets = torch.tensor([[1., 0., 0., 0.]] * 20)
+    t_src = (["t0", "t1"], SimpleNamespace(index=ix[:2]), targets[:2])
+    s_src = (["s0", "s1"], SimpleNamespace(index=ix[:2]), targets[:2])
+    h_src = (human_texts, SimpleNamespace(index=ix), targets)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("should not re-encode when prepared stages are supplied")
+
+    monkeypatch.setattr(job, "teacher_rows", fail)
+    monkeypatch.setattr(job, "synthetic_stage", fail)
+    monkeypatch.setattr(job, "labelled_rows", fail)
+
+    class StubReviewer:
+        def __init__(self):
+            self.model = torch.nn.Linear(2, 1)
+            self.packer = object()
+
+        def scores(self, items):
+            return [[2.0 if c == "a" else -2.0 for c in cands] for _, cands in items]
+
+    def fake_train_packed(model, packer, rows, **kw):
+        return {"steps": len(rows)}
+
+    scorer_file = tmp_path / "scorer.safetensors"
+    scorer_file.write_text("scorer")
+
+    def fake_save_reviewer(model, path, base_dir, scorer):
+        assert base_dir == tmp_path / "set_model"
+        Path(path).write_text("reviewer")
+
+    monkeypatch.setattr(job, "new_reviewer", lambda base: StubReviewer())
+    monkeypatch.setattr(job, "train_packed", fake_train_packed)
+    monkeypatch.setattr(job, "save_reviewer", fake_save_reviewer)
+
+    matcher = SimpleNamespace(seed=1363, retriever=SimpleNamespace(ids=list("abcd")), set_model=object())
+    table = SimpleNamespace(m=matcher, slots=object())
+    scorer_mod = SimpleNamespace(
+        score=lambda slots, batch: (
+            torch.tensor([[0.9, 0.2, 0.1, 0.05]] * len(batch.index)),
+            torch.full((len(batch.index),), 0.5),
+        )
+    )
+    eng = InteractionMatcher(table, scorer_mod)
+
+    prepared = [t_src, s_src, h_src]
+    history, reviewer_path = job.train(
+        eng, None, [], tmp_path, scorer_file, tmp_path, set(),
+        prepared=prepared, set_model_dir=tmp_path / "set_model", calibrate=True,
+    )
+    assert reviewer_path == tmp_path / "reviewer.safetensors"
+    assert "calibration" in history and history["calibration"]["a"] > 0
+    router = BenefitRouter.load(tmp_path / "router.safetensors", scorer_file, reviewer_path)
+    assert router.schema == "review-benefit-v2"
+    assert router.policy.threshold == 0.5
+    assert router.calibration == history["calibration"]

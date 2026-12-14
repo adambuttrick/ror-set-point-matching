@@ -41,8 +41,8 @@ def test_fresh_reviewer_uses_only_base_and_record_text(miner, monkeypatch):
     assert reviewer.cfg["calibration"] == {"a": 1., "b": 0.}
 
 
-def test_fit_miner_uses_fold_retrieval_then_trains_both_stages(miner, monkeypatch):
-    from ror_set_point.inference.interaction import Inputs
+def test_fit_miner_uses_fold_retrieval_skips_double_encode_and_preserves_fold_seeds(miner, monkeypatch):
+    from ror_set_point.inference.interaction_alignment import AlignedInputs
 
     events = []
 
@@ -51,9 +51,9 @@ def test_fit_miner_uses_fold_retrieval_then_trains_both_stages(miner, monkeypatc
         yield "active"
         events.append("closed")
 
-    def matcher(records, retriever, model, *, device, seed):
+    def matcher(records, retriever, model, *, device, seed, skip_retriever_encode=False):
         assert records == "records" and retriever == "fold/retriever"
-        assert model is None and seed == 1363
+        assert model is None and seed == 1363 and skip_retriever_encode is True
         return SimpleNamespace(lexical=SimpleNamespace(pool=pool), retriever=SimpleNamespace(ids=["x", "y"]))
 
     def index(m, records, aligned):
@@ -62,7 +62,7 @@ def test_fit_miner_uses_fold_retrieval_then_trains_both_stages(miner, monkeypatc
         def prepare(texts, pool):
             assert pool == "active"
             i = torch.tensor([[1, 0, -1]] * len(texts))
-            return Inputs(i, i, i)
+            return AlignedInputs(i, i, i, i, i)
 
         return SimpleNamespace(m=m, key={"weights": "fold"}, device="cpu", prepare=prepare)
 
@@ -82,9 +82,9 @@ def test_fit_miner_uses_fold_retrieval_then_trains_both_stages(miner, monkeypatc
         assert indices.tolist() == list(range(len(indices)))
         events.append(("scorer", initial, len(indices)))
 
-    def fit_review(engine, data, indices, initial):
+    def fit_review(engine, data, indices, initial, seed=1363):
         assert len(set(indices.tolist())) == len(indices)
-        events.append(("reviewer", initial, len(indices)))
+        events.append(("reviewer", initial, len(indices), seed))
 
     monkeypatch.setattr(miner.torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(miner, "flash_attn_available", lambda: True)
@@ -96,10 +96,50 @@ def test_fit_miner_uses_fold_retrieval_then_trains_both_stages(miner, monkeypatc
     monkeypatch.setattr(miner, "fit_review", fit_review)
     monkeypatch.setattr(miner, "REVIEW_SAMPLE", 2)
     row = dict(s="synthetic", c=["missing", "y"], y=[1., 1.], m=[0, 0])
-    engine, report = miner.fit_miner("records", Path("fold/retriever"), iter([row] * 5), iter([row] * 3), 74)
-    assert events == [("scorer", True, 5), ("reviewer", True, 2), ("scorer", False, 3),
-                      ("reviewer", False, 3), "closed"]
+    engine, report = miner.fit_miner("records", Path("fold/retriever"), iter([row] * 5), iter([row] * 3), 1365)
+    assert events == [("scorer", True, 5), ("reviewer", True, 2, 1365), ("scorer", False, 3),
+                      ("reviewer", False, 3, 1465), "closed"]
     assert report["stage1"]["reviewer_rows"] == 2 and report["stage2"]["reviewer_rows"] == 3
-    assert report["seed"] == 74 and report["index"]["weights"] == "fold"
+    assert report["seed"] == 1365 and report["index"]["weights"] == "fold"
     assert not engine.scorer.training and not engine.reviewer.model.training
     assert engine.reviewer.model.enc.weight.dtype == torch.bfloat16
+
+
+def test_fit_review_forwards_fold_seed_and_masks_soft_held_out_targets(miner, monkeypatch):
+    from ror_set_point.inference.interaction import InteractionMatcher
+
+    seen_calls = []
+
+    def fake_train_packed(model, packer, rows, **kw):
+        seen_calls.append((rows, kw))
+
+    monkeypatch.setattr(miner, "train_packed", fake_train_packed)
+
+    ids = list("abcdefgh")
+    matcher = SimpleNamespace(seed=1363, retriever=SimpleNamespace(ids=ids))
+    table = SimpleNamespace(m=matcher, slots=object())
+    n = 12
+    x = SimpleNamespace(index=torch.arange(8).repeat(n, 1))
+    # Candidate 1 carries a -1.0 soft held-out mask; candidate 0 is positive 1.0.
+    y = torch.zeros((n, 8))
+    y[:, 0] = 1.0
+    y[:, 1] = -1.0
+    p = torch.tensor([[0.9, 0.8, 0.2, 0.15, 0.12, 0.1, 0.05, 0.01]] * n)
+    scorer = SimpleNamespace(score=lambda slots, batch, risk=False: (p, None))
+    reviewer = SimpleNamespace(model=torch.nn.Linear(2, 1), packer=object())
+    eng = InteractionMatcher(table, scorer, reviewer=reviewer)
+
+    texts = [f"s{i}" for i in range(n)]
+    indices = torch.arange(n)
+    miner.fit_review(eng, (texts, x, y), indices, initial=True, seed=1364)
+    miner.fit_review(eng, (texts, x, y), indices, initial=False, seed=1464)
+
+    rows_1, kw_1 = seen_calls[0]
+    rows_2, kw_2 = seen_calls[1]
+    assert kw_1["seed"] == 1364 and kw_2["seed"] == 1464
+    assert [len(r["c"]) for r in rows_1] != [len(r["c"]) for r in rows_2]
+    # Verify -1.0 candidate b is masked (m=0, y=0.0) rather than active 0.0 negative.
+    for row in rows_1:
+        by_id = dict(zip(row["c"], zip(row["y"], row["m"], strict=True), strict=True))
+        assert by_id["a"] == (1.0, 1)
+        assert by_id["b"] == (0.0, 0)

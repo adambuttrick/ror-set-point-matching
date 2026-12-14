@@ -25,6 +25,13 @@ def read_records(path):
     return read_jsonl(records_file(path))
 
 
+def load_records(records):
+    """Return a list of record dicts from either a records folder path or an existing iterable."""
+    if isinstance(records, (str, os.PathLike)):
+        return list(read_records(records))
+    return records if isinstance(records, list) else list(records)
+
+
 class Records:
     def __init__(self, path):
         self.path = path

@@ -40,6 +40,24 @@ def test_cluster_intervals_and_paired_changes(intervals):
     assert 0 < dropped["precision"] < 513
     assert dropped == result["dropped"]["hard_vs_control"]
     assert dropped == result["dropped"]["hard_vs_baseline"]
+    assert "string_intervals" not in result
+
+
+def test_include_string_ci_sanity_check(intervals):
+    texts = [f"s{i}" for i in range(40)]
+    gold = [{"giant"} for _ in range(30)] + [{f"u{i}"} for i in range(10)]
+    hard = [gold[i] if i % 2 == 0 else set() for i in range(40)]
+    answers = dict(hard=hard, control=gold, baseline=[set()] * 40)
+    result = intervals(texts, gold, answers, resamples=300, include_string_ci=True)
+    json.dumps(result, allow_nan=False)
+    assert "string_intervals" in result
+    si = result["string_intervals"]
+    assert si["rows"] == 40
+    assert si["seed"] == result["seed"]
+    assert si["resamples"] == 300
+    assert si["hard"]["exact"][0] <= 0.5 <= si["hard"]["exact"][1]
+    assert si["hard_vs_control"]["exact"][1] <= 0.0
+    assert si["hard_vs_baseline"]["exact"][0] >= 0.0
 
 
 def test_undefined_and_empty_samples(intervals):

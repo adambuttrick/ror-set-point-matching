@@ -5,6 +5,9 @@ import math
 import random
 
 
+_BOOTSTRAP_CHUNK = 64
+
+
 def log_binom_pmf(k, n, p):
     if p <= 0:
         return 0.0 if k == 0 else -math.inf
@@ -185,3 +188,172 @@ def bootstrap(per_string, n_resamples, seed, level=0.95, dropped=None):
     """Percentile intervals for exact match, precision and recall. per_string: [(exact 0/1, true positives, named,
     gold)] for each string; strings are resampled with replacement."""
     return cluster_bootstrap([(1, e, t, m, g) for e, t, m, g in per_string], n_resamples, seed, level, dropped=dropped)
+
+
+def held_out_metrics(rows, predictions, records, held):
+    """Match score.py --record-group. Exact match still requires the full set on mixed rows."""
+    hits, counts = collections.Counter(), collections.Counter()
+    exact = strings = 0
+    for row, pred in zip(rows, predictions, strict=True):
+        gold = {y for x in row["ror_ids"] if (y := records.resolve(x))}
+        targets = gold & held
+        if targets:
+            answer = {records.resolve(x) or x for x, _ in pred}
+            counts.update(targets)
+            hits.update(targets & answer)
+            strings += 1
+            exact += answer == gold
+    if not strings:
+        raise ValueError("split has no links to held-out institutions")
+    macro = sum(hits[rid] / n for rid, n in counts.items()) / len(counts)
+    return dict(rows=strings, records=len(counts), exact_hits=exact, exact_match=exact / strings,
+                tp=hits.total(), gold=counts.total(), micro_recall=hits.total() / counts.total(), macro_recall=macro)
+
+
+def _bootstrap_totals(table, n_cols, resamples, seed):
+    """Draw whole clusters with replacement, sharing their multiplicities across models."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    k = len(table)
+    totals = np.zeros((resamples, n_cols), dtype=np.int64)
+    if k:
+        for start in range(0, resamples, _BOOTSTRAP_CHUNK):
+            block = totals[start:start + _BOOTSTRAP_CHUNK]
+            # Offset each draw's IDs so one bincount yields a histogram per replicate.
+            ids = rng.integers(k, size=(len(block), k))
+            ids += np.arange(len(block))[:, None] * k
+            weights = np.bincount(ids.ravel(), minlength=ids.size).reshape(ids.shape)
+            block[:] = weights @ table
+    return totals
+
+
+def _quantile_bounds(level):
+    if level == 0.95:
+        return 0.025, 0.975
+    alpha = (1 - level) / 2
+    return alpha, 1 - alpha
+
+
+def _summarize_rates(rates, models, primary, resamples, level):
+    import numpy as np
+
+    qs = list(_quantile_bounds(level))
+    result = {"dropped": {}}
+    for name in models:
+        key = primary if name == primary else f"{primary}_vs_{name}"
+        result[key], result["dropped"][key] = {}, {}
+        for metric, base in rates[primary].items():
+            values = base if name == primary else base - rates[name][metric]
+            valid = values[np.isfinite(values)]
+            if len(valid) < resamples:
+                result["dropped"][key][metric] = resamples - len(valid)
+            result[key][metric] = np.quantile(valid, qs).tolist() if len(valid) else [None, None]
+    return result
+
+
+def _group_counts(group, gold, answers, models):
+    row = [len(group), sum(len(gold[i]) for i in group)]
+    for name in models:
+        pred = answers[name]
+        row.extend((sum(gold[i] == pred[i] for i in group),
+                    sum(len(gold[i] & pred[i]) for i in group),
+                    sum(len(pred[i]) for i in group)))
+    return row
+
+
+def _rates_from_totals(totals, models):
+    import numpy as np
+
+    rows, links = totals[:, :2].T
+    rates = {}
+    for j, name in enumerate(models):
+        exact, tp, named = totals[:, 2 + 3 * j:5 + 3 * j].T
+        with np.errstate(invalid="ignore"):
+            rates[name] = dict(exact=exact / rows, precision=tp / named,
+                               recall=tp / links, f1=2 * tp / (named + links))
+    return rates
+
+
+def multi_model_intervals(texts, gold, answers, *, models=("hard", "control", "baseline"), primary="hard",
+                          resamples=5000, seed=20261023, level=0.95, include_string_ci=False):
+    """Return cluster percentile intervals for `primary` and paired differences against other models.
+    When include_string_ci=True, also compute string-level intervals under 'string_intervals'."""
+    import numpy as np
+
+    if resamples <= 0:
+        raise ValueError("resamples must be positive")
+    if not 0 < level < 1:
+        raise ValueError("level must be between 0 and 1")
+    if primary not in models:
+        raise ValueError(f"primary model {primary!r} not in models")
+    if len(texts) != len(gold) or any(len(answers[name]) != len(gold) for name in models):
+        raise ValueError("unaligned texts, gold or predictions")
+
+    n_cols = 2 + 3 * len(models)
+    groups = clusters(dict(enumerate(gold)), dict(enumerate(texts)))
+    k, effective, share = cluster_diagnostics(groups)
+    result = dict(clusters=k, effective_clusters=effective, max_cluster_share=share,
+                  resamples=resamples, seed=seed)
+    table = np.asarray([_group_counts(group, gold, answers, models) for group in groups], dtype=np.int64)
+    totals = _bootstrap_totals(table, n_cols, resamples, seed)
+    result.update(_summarize_rates(_rates_from_totals(totals, models), models, primary, resamples, level))
+    if include_string_ci:
+        s_table = np.asarray([_group_counts((i,), gold, answers, models) for i in range(len(gold))], dtype=np.int64)
+        s_totals = _bootstrap_totals(s_table, n_cols, resamples, seed)
+        s_summary = _summarize_rates(_rates_from_totals(s_totals, models), models, primary, resamples, level)
+        result["string_intervals"] = dict(rows=len(gold), resamples=resamples, seed=seed, **s_summary)
+    return result
+
+
+def held_out_intervals(texts, gold, answers, held, *, models=("hard", "control", "baseline"), primary="hard",
+                       resamples=5000, seed=20261023, level=0.95, include_string_ci=False):
+    """Return cluster percentile intervals for held-out exact_match and micro_recall."""
+    import numpy as np
+
+    if resamples <= 0:
+        raise ValueError("resamples must be positive")
+    if not 0 < level < 1:
+        raise ValueError("level must be between 0 and 1")
+    if primary not in models:
+        raise ValueError(f"primary model {primary!r} not in models")
+    if len(texts) != len(gold) or any(len(answers[name]) != len(gold) for name in models):
+        raise ValueError("unaligned texts, gold or predictions")
+
+    idx = [i for i, g in enumerate(gold) if g & held]
+    h_texts = [texts[i] for i in idx]
+    h_gold = [gold[i] for i in idx]
+    h_targets = [gold[i] & held for i in idx]
+    h_answers = {name: [answers[name][i] for i in idx] for name in models}
+
+    def _held_counts(group):
+        row = [len(group), sum(len(h_targets[i]) for i in group)]
+        for name in models:
+            pred = h_answers[name]
+            row.extend((sum(h_gold[i] == pred[i] for i in group),
+                        sum(len(h_targets[i] & pred[i]) for i in group)))
+        return row
+
+    def _held_rates(totals):
+        rows, links = totals[:, :2].T
+        rates = {}
+        for j, name in enumerate(models):
+            exact, tp = totals[:, 2 + 2 * j:4 + 2 * j].T
+            with np.errstate(invalid="ignore"):
+                rates[name] = dict(exact_match=exact / rows, micro_recall=tp / links)
+        return rates
+
+    n_cols = 2 + 2 * len(models)
+    groups = clusters(dict(enumerate(h_gold)), dict(enumerate(h_texts)))
+    k, effective, share = cluster_diagnostics(groups)
+    result = dict(rows=len(idx), clusters=k, effective_clusters=effective, max_cluster_share=share,
+                  resamples=resamples, seed=seed)
+    table = np.asarray([_held_counts(group) for group in groups], dtype=np.int64)
+    totals = _bootstrap_totals(table, n_cols, resamples, seed)
+    result.update(_summarize_rates(_held_rates(totals), models, primary, resamples, level))
+    if include_string_ci:
+        s_table = np.asarray([_held_counts((i,)) for i in range(len(idx))], dtype=np.int64)
+        s_totals = _bootstrap_totals(s_table, n_cols, resamples, seed)
+        s_summary = _summarize_rates(_held_rates(s_totals), models, primary, resamples, level)
+        result["string_intervals"] = dict(rows=len(idx), resamples=resamples, seed=seed, **s_summary)
+    return result

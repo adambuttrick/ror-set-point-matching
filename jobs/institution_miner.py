@@ -1,4 +1,5 @@
 """Train both mining passes from scratch on one fold's filtered training streams."""
+import os
 import random
 
 import torch
@@ -15,6 +16,10 @@ BASE = "jhu-clsp/mmBERT-base"
 REVISION = "c5955035435e2bf121cde7f3c8863ef52ff35d82"
 REVIEW_SAMPLE = 100_000
 SHUFFLE_SEED = 1363
+
+
+def _workers():
+    return int(os.environ.get("WORKERS") or min(16, max(1, (os.cpu_count() or 2) - 1)))
 
 
 class MiningReviewer(SetMatcher):
@@ -76,11 +81,11 @@ def fit_fast(engine, x, y, train, initial):
     model.project_records()
 
 
-def fit_review(engine, data, train, initial):
+def fit_review(engine, data, train, initial, seed=SHUFFLE_SEED):
     texts, x, y = data
     p, _ = engine.scorer.score(engine.table.slots, x, risk=False)
     quick = engine.answers(x.index, p)
-    rng = random.Random(1363)
+    rng = random.Random(seed)
     selected = train.tolist()
     widths = rng.choices([3, 4, 6, 8], weights=[1, 3, 3, 3], k=len(selected))
     items = engine.review_items(texts, x, p, quick, selected, widths)
@@ -88,26 +93,32 @@ def fit_review(engine, data, train, initial):
     rows = []
     for (s, c), ix, target in zip(items, x.index[train].tolist(), y[train].tolist(), strict=True):
         by_id = {ids[j]: a for j, a in zip(ix, target, strict=True) if j >= 0}
-        rows.append(dict(s=s, c=c, y=[by_id[rid] for rid in c]))
+        values = [by_id[rid] for rid in c]
+        if not any(v >= 0 for v in values):
+            continue
+        rows.append(dict(s=s, c=c, y=[max(0., v) for v in values], m=[int(v >= 0.) for v in values]))
     reviewer = engine.reviewer
     train_packed(reviewer.model, reviewer.packer, rows, epochs=1 if initial else 2,
-                 lr=2e-5 if initial else 7e-6, batch_tokens=16384 if initial else 8192)
+                 lr=2e-5 if initial else 7e-6, batch_tokens=16384 if initial else 8192, seed=seed)
     reviewer.model.eval()
 
 
 def fit_stage(engine, pool, rows, initial, seed):
     # prepare retrieves with this fold's E5 and remaps labels by ID. It ignores the
     # original candidate order, inserted positives and global mention masks.
+    stage_seed = seed if initial else seed + 100
+    torch.manual_seed(stage_seed)
     data = prepare(engine.table, pool, rows)
     texts, batch, labels = data
-    if not texts or not ((labels >= 0) & (labels <= 1)).all():
+    valid_labels = ((labels >= 0) & (labels <= 1)) | (labels == -1)
+    if not texts or not valid_labels.all():
         raise ValueError("expected a nonempty stage with finite probability labels")
     indices = torch.arange(len(texts), device=engine.table.device)
     fit_fast(engine, batch, labels, indices, initial)
     if initial and len(texts) > REVIEW_SAMPLE:
-        sample = random.Random(seed).sample(range(len(texts)), REVIEW_SAMPLE)
+        sample = random.Random(stage_seed).sample(range(len(texts)), REVIEW_SAMPLE)
         indices = torch.tensor(sample, device=engine.table.device)
-    fit_review(engine, data, indices, initial)
+    fit_review(engine, data, indices, initial, seed=stage_seed)
     return dict(scorer_rows=len(texts), reviewer_rows=len(indices), scorer_epochs=4 if initial else 5,
                 reviewer_epochs=1 if initial else 2)
 
@@ -117,13 +128,14 @@ def fit_miner(records, retriever, initial, human, seed):
     if torch.cuda.device_count() != 1 or not flash_attn_available():
         raise ValueError("institution mining requires one GPU with flash-attention 2")
     torch.manual_seed(seed)
-    matcher = Matcher(records, str(retriever), None, device="cuda", seed=SHUFFLE_SEED)
+    matcher = Matcher(records, str(retriever), None, device="cuda", seed=SHUFFLE_SEED,
+                      skip_retriever_encode=True)
     table = InteractionIndex(matcher, records, aligned=True)
     reviewer = MiningReviewer(records, table.device)
     scorer = InteractionScorer(table).to(table.device)
     engine = InteractionMatcher(table, scorer, reviewer=reviewer)
     stats = dict(seed=seed, shuffle_seed=SHUFFLE_SEED, base=BASE, revision=REVISION, index=table.key)
-    with matcher.lexical.pool(16) as pool:
+    with matcher.lexical.pool(_workers()) as pool:
         for name, rows in (("stage1", initial), ("stage2", human)):
             stats[name] = fit_stage(engine, pool, rows, name == "stage1", seed)
             print("Trained mining models", name, stats[name], flush=True)

@@ -61,7 +61,9 @@ def labelled_negatives(a, rows):
         return {r["id"]: r["ror_ids"] for r in read_jsonl(a.labelled_negatives)}
     from ror_set_point.inference.lexical import LexicalIndex
     ix = LexicalIndex(a.records)
-    return {r["id"]: ix.top(r["text"], 10) for r in rows}
+    workers = getattr(a, "workers", 1)
+    texts = [r["text"] for r in rows]
+    return {r["id"]: hits for r, hits in zip(rows, ix.top_many(texts, 10, workers=workers), strict=True)}
 
 
 def main():
@@ -83,6 +85,8 @@ def main():
     ap.add_argument("--strict", action="store_true", help="leave out synthetic strings that name a held-out record")
     ap.add_argument("--labelled-repeat", type=int, default=3)
     ap.add_argument("--seed", type=int, default=1363)
+    ap.add_argument("--workers", type=int, default=max(1, min(16, os.cpu_count() or 1)),
+                    help="processes for lexical negative lookup")
     ap.add_argument("--out", required=True)
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()

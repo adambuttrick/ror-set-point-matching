@@ -12,7 +12,7 @@ This document tells how to run the pipeline on [Hugging Face Jobs](https://huggi
 | `verify.sh` | Steps 1 to 4 on the test splits, compared with the published results | GPU |
 | `relabel.sh` | Asks the teacher model about the pairs of one shard ([The teacher](#the-teacher)) | GPU |
 | `train.sh` | Runs pytest, trains the retriever and set model (`MODE=smoke`, `unseen` or `full`), and scores validation | GPU |
-| `strict_accelerated.sh` | [Train the fast matcher](training-5-fast.md) or merge the results from five folds | GPU for training, CPU for merge |
+| `strict_accelerated.sh` | [Audit](training-5-fast.md#check-the-training-split), [train the fast matcher](training-5-fast.md) or merge five folds (`STEP=audit`, `fit`, `merge` or `replay`) | GPU for training, CPU for audit and merge |
 | `institution_crossfit.sh` | [Find difficult training examples](institution-mining.md) | One GPU per fold |
 | `institution_eval.sh` | Check validation and measure speed. With `FINAL_EVAL=1`, run the [four tests](institution-suite.md) | One GPU |
 | `submit.sh` | Starts a step as a job. It runs on your computer | |
@@ -42,7 +42,9 @@ jobs/submit.sh match --flavor h200 --timeout 1h --detach \
     -e OUT=/bucket/runs/fast/answers.jsonl
 ```
 
-Use `FAST` with `MODE=run`. The job reads the registry from `/dataset/data/ror_records`. It builds the fast index in memory. It skips steps 1 and 2. To score a labeled validation file, use `pipeline` with the same options and add `-e GOLD=<path>`.
+Use `FAST` with `MODE=run`. During startup, `FastMatcher` streams record projections in chunks and `torch.cuda.max_memory_allocated()` measures 3.91 GiB resident, `5.05 GiB` cold startup peak, and `8.47 GiB` runtime peak on H200 at `--batch-tokens 65536` (`5.18 GiB` with `ROR_STAGE1_CHUNK=512` and `ROR_OVERLAP_STAGES=0`), or 2.70 GiB resident and `3.85 GiB` startup peak with `--quantize-index`. Fast jobs therefore run on 12 GB to 24 GB Ampere and newer GPUs such as `l4x1` and `l4x4` as well as `h200`.
+
+Pass `--fast-cache /bucket/index/fast_index.safetensors` in `MATCH_ARGS` (or `-e FAST_CACHE=/bucket/index/fast_index.safetensors`) to save and reuse the 2.76 GiB pre-projected record index so warm runs skip E5 record encoding (`11.4` to `14.5 s` warm load vs `35` to `43 s` cold on H200). On sharded jobs (multiple GPUs or `PROCS_PER_GPU > 1`), `jobs/match.sh` validates or builds this fast index cache once via `ensure_fast_cache` before starting the shards. Because the loader hashes decompressed record bytes, `records.jsonl.gz` from `ror_data.sh` works alongside `train.jsonl` automatically. To run the fast matcher against a newer ROR release such as v2.15 or later, point `RECORDS` at that folder and set `-e ALLOW_NEW_RECORDS=1` (or add `--allow-new-records` to `MATCH_ARGS`). You can also pass `--batch-tokens`, `--batch-size`, `--dedup-cache`, `--quantize-index` or `--raw-fast-scores` in `MATCH_ARGS`. To score a labeled validation file, use `pipeline` with the same options and add `-e GOLD=<path>`.
 
 Use a new `OUT` path for each input or model. To continue an interrupted job, use the original settings and output path.
 
@@ -70,7 +72,7 @@ See [phase 5](training-5-fast.md) to repeat training. Use the [test procedure](i
 
 The image is `ghcr.io/astral-sh/uv:0.12.1-python3.12-trixie` (`IMAGE` changes it). Each job has its own copy of the code. Thus a change to the code does not change a job that has started.
 
-The original data and scoring steps use the Python in the image. The merge step uses the project environment on a CPU. The steps on a GPU first make the project's environment with `uv sync --locked --extra gpu`. This takes 40 to 60 seconds. They stop when flash-attn does not import, because the set model would then run 5.6 times slower.
+The original data, merge and scoring steps use the Python in the image. The steps on a GPU first make the project's environment with `uv sync --locked --extra gpu`. This takes 40 to 60 seconds. They stop when flash-attn does not import, because the set model would then run 5.6 times slower.
 
 Set the options with environment variables (`-e NAME=value`). All steps share these settings.
 
@@ -96,7 +98,7 @@ runs/<name>/                                    answers, candidates and scores
 
 ## Step 1: the records folder
 
-Steps 1 and 2 apply to the full matcher.
+Step 1 also works with the fast matcher. Its compressed `records.jsonl.gz` matches v2.14 `train.jsonl` automatically through decompressed content hashing, and newer releases such as v2.15 or later work with `--allow-new-records`. Step 2 builds the retriever-only index for the full matcher.
 
 ```
 jobs/submit.sh ror_data --flavor cpu-basic --timeout 30m
@@ -141,8 +143,13 @@ The input can also be in a dataset repository. Mount it with `-v hf://datasets/<
 | `INPUT` | | JSON Lines (`.jsonl` or `.jsonl.gz`, fields `id` and `text`), or `.txt` with one string on each line |
 | `OUT` | | The answers. JSON Lines, not gzip |
 | `MODE` | `run` | `run`, `candidates` or `answer` ([inference.md](inference.md#match-in-two-steps)) |
-| `WORKERS` | The vCPUs for each GPU, minus 1 | Processes for the lexical index, for each GPU |
-| `MATCH_ARGS` | | Other options of match, for example `--text-field affiliation --chunk-size 50000` |
+| `WORKERS` | The vCPUs for each match process, minus 1 | Processes for the lexical index, per match process |
+| `PROCS_PER_GPU` | `1` | Match processes to run concurrently on each GPU via `jobs/shards.py --procs-per-gpu` |
+| `FAST` | | Path to a fast model folder such as `/fast` (use with `MODE=run` only) |
+| `FAST_CACHE` | `$WORK/fast_index.safetensors` on sharded fast runs | Optional path for the pre-projected fast index cache |
+| `ALLOW_NEW_RECORDS` | `0` | Set `1` to pass `--allow-new-records` when `RECORDS` uses a newer ROR release than the fast bundle |
+| `PARTITION` | `hash` | Sharded routing mode for `jobs/shards.py` (`hash` or `contiguous`) |
+| `MATCH_ARGS` | | Other options of match, for example `--text-field affiliation --chunk-size 50000 --dedup-cache 200000` or `--fast-cache /bucket/index/fast_index.safetensors --quantize-index` |
 
 The step uses the vCPUs of the job's cgroup, not `nproc`. On an h200 job, `nproc` gives the 224 CPUs of the host.
 
@@ -156,16 +163,18 @@ For example, if the job writes 14,000 rows before a timeout, increase `--timeout
 
 ### Several GPUs
 
-On a machine with several GPUs, `match.sh` uses `jobs/shards.py` to start one process per GPU.
+On a machine with several GPUs, or when `PROCS_PER_GPU` is greater than `1`, `match.sh` uses `jobs/shards.py` (`--gpus` and `--procs-per-gpu`) to start `GPUS * PROCS_PER_GPU` concurrent processes.
 
-1. The full matcher checks its index once. The fast matcher builds an index on each GPU.
-2. It divides the input into parts of consecutive rows, one part for each GPU. A `.txt` input becomes JSON Lines rows with the line number as `id`, as match gives it.
-3. Process i runs on GPU i (`CUDA_VISIBLE_DEVICES`), with its part as `--input` and `OUT.parts/part-i.jsonl` as `--out`, with `--resume`.
-4. When all parts are complete, it joins them into `OUT` in the order of the input, and removes `OUT.parts`.
+1. The full matcher checks its retriever index once. In fast mode, `jobs/match.sh` validates or builds the `--fast-cache` pre-projected record index once via `ensure_fast_cache` before starting the shards so each process loads the cached tensors instead of repeating E5 record encoding.
+2. By default (`PARTITION=hash`, `jobs/shards.py --partition hash`), the script streams the input in one pass and routes each row by `crc32(text) % total_parts`. Identical strings land on the same shard and share its `--dedup-cache` (default `200000` distinct strings across chunks, `0` turns it off). It writes `OUT.parts/order.bin` so the join restores the original input row order. Set `PARTITION=contiguous` (or `--partition contiguous` on `jobs/shards.py`) to split consecutive rows instead (byte-balanced on line boundaries for uncompressed JSONL). A `.txt` input becomes JSON Lines rows with the line number as `id`, as match gives it.
+3. Each process pins its target GPU from `CUDA_VISIBLE_DEVICES` (`part_idx // procs_per_gpu`), divides the cgroup vCPU budget and `RAYON_NUM_THREADS` across all concurrent processes, and writes `OUT.parts/part-i.jsonl` with `--resume`.
+4. When all parts finish, `jobs/shards.py` joins them into `OUT` in exact input order and removes `OUT.parts`.
 
-`OUT.parts/plan.json` gives the input, its number of rows and the number of parts. When a job ends just after the join, the bucket can keep some files of `OUT.parts`. Parts with no plan are thus removed when a run starts, and `OUT.parts` is removed when `OUT` is complete.
+On high-memory GPUs such as H200, where each fast process holds `3.91 GiB` resident VRAM, setting `PROCS_PER_GPU=2` overlaps Python JSONL chunk I/O across two processes on the same GPU. On `100,000` distinct strings with `--dedup-cache 0`, `PROCS_PER_GPU=2` finished active chunk matching in `25.0` to `26.1 s` (`3,831` rows per second across the slower shard, `+16%` over `PROCS_PER_GPU=1` at `30.3 s` or `3,302` rows per second, with `0` output differences across all `100,000` rows, while `PROCS_PER_GPU=3` plateaued at `26.1 s` where H200 compute saturates). Because splitting shards, loading two processes, and joining outputs add fixed startup work, keep `PROCS_PER_GPU=1` for small files and use `PROCS_PER_GPU=2` on multi-million-row H200 runs.
 
-If a process fails, the others continue. Resume with the same number of GPUs, including for a job that started on one GPU. To change the number of GPUs, start a new job with a different output path.
+`OUT.parts/plan.json` records the input path, total rows, partition mode, per-part row counts, and `gpus` and `procs_per_gpu` when `procs_per_gpu` exceeds `1`. When a job ends just after the join, the bucket can keep some files of `OUT.parts`. Parts with no plan are removed when a run starts, and `OUT.parts` is removed when `OUT` is complete.
+
+If a process fails, the others continue. Resume with the same `--gpus`, `--procs-per-gpu`, and `--partition` settings. To change any of those settings, start a new job with a different output path.
 
 The full matcher processed 40,000 strings in 199 seconds on four NVIDIA L4 GPUs (`l4x4`), including loading. Scores can vary slightly [across GPUs](#compare-results-across-gpus).
 

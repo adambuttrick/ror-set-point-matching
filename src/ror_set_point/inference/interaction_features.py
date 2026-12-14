@@ -1,6 +1,16 @@
 """Summarize query and candidate token matches for a learned set scorer."""
 
+import os
+import threading
+
 import torch
+
+F_POOLED = 0
+F_DENSE_RANK = 1
+F_DENSE_RR = 2
+F_LEX_RANK = 3
+F_LEX_RR = 4
+F_REC_EXACT_IDF = 32
 
 
 def _margin(values):
@@ -34,7 +44,7 @@ def _summaries(sim, exact, bigrams, valid, weights, count, total):
 
 
 @torch.no_grad()
-def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf):
+def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf, *, rvec_scale=None):
     """Return [batch, candidates, 48] float32 features. Token and candidate padding use -1.
 
     qvec and rvec are unit vectors for each token. scores are pooled cosines, ranks and lex
@@ -69,7 +79,13 @@ def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf)
 
     # Use one matrix product per query, without repeating the query for every candidate.
     # Keep the large [B,T,C,S] product in the input dtype. Only the maxima need float32.
-    records = rvec.index_select(0, ix).reshape(b, c * s, -1)
+    records = rvec.index_select(0, ix)
+    if rvec_scale is not None:
+        scale = rvec_scale.index_select(0, ix) if rvec_scale.ndim >= 1 and rvec_scale.shape[0] == rvec.shape[0] else rvec_scale
+        records = records.to(qvec.dtype) * scale.to(qvec.dtype)
+    elif records.dtype != qvec.dtype:
+        records = records.to(qvec.dtype)
+    records = records.reshape(b, c * s, -1)
     pairs = torch.bmm(qvec, records.transpose(1, 2)).view(b, t, c, s)
     pairs.masked_fill_((~qmask).transpose(1, 2).unsqueeze(-1) | (~rmask).unsqueeze(1), -2.)
     qmax, rmax = pairs.amax(-1).float(), pairs.amax(1).float()
@@ -96,8 +112,8 @@ def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf)
     best_margin = margin.masked_fill(~qmask, -3.).amax(-1)
     shared = qhit.sum(1, keepdim=True, dtype=torch.float32)
     unique = qw * (qhit & (shared == 1))
-    # Dense rank breaks ties in quantized pooled scores.
-    leader = ranks.masked_fill(pooled != pooled.amax(1, keepdim=True), 33.).argmin(1)
+    # Break pooled ties consistently with interaction_graph (dense rank, then lexical rank).
+    leader = (11 * ranks + lex).masked_fill(pooled != pooled.amax(1, keepdim=True), 1e9).argmin(1)
     leader = leader[:, None, None].expand(b, 1, t)
     features.extend([
         peak.masked_fill(peak == -2, 0.), best_margin.masked_fill(best_margin == -3, 0.),
@@ -109,3 +125,70 @@ def interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf)
         (qw * (~qhit & (shared > 0))).sum(-1) / qi,
     ])
     return torch.stack(features, dim=-1).masked_fill_(~valid.unsqueeze(-1), 0.)
+
+
+_COMPILED_INTERACTION_FEATURES = None
+_COMPILE_FAILED = False
+_COMPILE_LOCK = threading.Lock()
+
+
+def _get_compiled_interaction_features():
+    global _COMPILED_INTERACTION_FEATURES, _COMPILE_FAILED
+    if _COMPILE_FAILED:
+        return None
+    if _COMPILED_INTERACTION_FEATURES is not None:
+        return _COMPILED_INTERACTION_FEATURES
+    with _COMPILE_LOCK:
+        if _COMPILE_FAILED:
+            return None
+        if _COMPILED_INTERACTION_FEATURES is None:
+            try:
+                _COMPILED_INTERACTION_FEATURES = torch.compile(interaction_features, dynamic=True)
+            except Exception:
+                _COMPILE_FAILED = True
+                return None
+        return _COMPILED_INTERACTION_FEATURES
+
+
+def _can_compile_features(qvec, b, c, compile_enabled):
+    return (
+        compile_enabled
+        and qvec.is_cuda
+        and b >= 64
+        and c > 0
+        and not torch.is_grad_enabled()
+        and os.environ.get("ROR_COMPILE_FEATURES", "0") == "1"
+    )
+
+
+def compiled_interaction_features(
+    qvec,
+    qids,
+    rvec,
+    rids,
+    index,
+    scores,
+    ranks,
+    lex,
+    idf,
+    *,
+    rvec_scale=None,
+    compile_enabled=True,
+):
+    """Run interaction_features through a lazily cached torch.compile handle on large CUDA batches."""
+    global _COMPILED_INTERACTION_FEATURES, _COMPILE_FAILED
+    b, c = index.shape
+    if _can_compile_features(qvec, b, c, compile_enabled):
+        fn = _get_compiled_interaction_features()
+        if fn is not None:
+            try:
+                return fn(qvec, qids, rvec, rids, index, scores, ranks, lex, idf, rvec_scale=rvec_scale)
+            except Exception:
+                out = interaction_features(
+                    qvec, qids, rvec, rids, index, scores, ranks, lex, idf, rvec_scale=rvec_scale
+                )
+                with _COMPILE_LOCK:
+                    _COMPILE_FAILED = True
+                    _COMPILED_INTERACTION_FEATURES = None
+                return out
+    return interaction_features(qvec, qids, rvec, rids, index, scores, ranks, lex, idf, rvec_scale=rvec_scale)

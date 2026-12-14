@@ -2,7 +2,7 @@
 
 We used the human labels in the strict training split. We trained five matchers. Each scored strings that the other four used for training. We also kept all the correct institutions of those strings out of its positive training labels.
 
-We call a string difficult if the predicted set of records differs from the human labels. The [final training pass](training-5-fast.md) combines ordinary examples with difficult ones where the reviewer can learn from the error.
+We call a string difficult if the predicted set of records differs from the human labels. The [final training pass](training-5-fast.md) combines ordinary examples with difficult ones from `institution_reviewer` so the reviewer can learn from those errors. With `REPLAY_SCORER=1`, the replay step also uses `institution_ranking` to fine-tune the candidate scorer on shortlist omissions.
 
 ## Counts
 
@@ -37,7 +37,7 @@ Download the [dataset](https://huggingface.co/datasets/adambuttrick/ror-set-poin
 | `all.jsonl.gz` | `institution_all` | 16,260 | All eligible training rows with candidates, scores and errors |
 | `hard.jsonl.gz` | `institution_hard` | 2,296 | All rows with an incorrect answer |
 | `retrieval.jsonl.gz` | `institution_retrieval` | 159 | Rows with a correct record missing from the initial candidates |
-| `ranking.jsonl.gz` | `institution_ranking` | 283 | Rows for training the candidate scorer |
+| `ranking.jsonl.gz` | `institution_ranking` | 283 | Shortlist-omission rows for fine-tuning the candidate scorer (`REPLAY_SCORER=1`) |
 | `reviewer.jsonl.gz` | `institution_reviewer` | 1,879 | Difficult rows for the reviewer |
 
 The key `k` matches `id` in `affiliations_unseen_institutions` train. The field `fold` identifies the matcher that scored the row. The last two files also give the string `s`, candidates `c`, targets `y`, mask `m`, complete labels `gold` and requested `width`. Ignore candidates where `m` is zero.
@@ -83,4 +83,4 @@ jobs/submit.sh strict_accelerated --flavor cpu-upgrade --timeout 30m \
 
 The job checks that each eligible training key occurs once. It checks the exclusions, retriever, candidates, scores and labels for each fold. It prints the SHA-256 hash of the new manifest. Add `-e MINED=/bucket/runs/merged -e MINED_SHA=<hash>` to the [final training job](training-5-fast.md#repeat-the-final-training-pass).
 
-Use the new manifest hash even if all five data files match the published files. The manifest can contain different metadata.
+Use the new manifest hash even if all five data files match the published files. The manifest can contain different metadata. In the replay job, set `PRIMARY_ONLY=1` (`--primary-only` on `jobs/institution_replay.py`) to train only the primary seed-1363 hard reviewer instead of all three paired seeds, set `REPLAY_SCORER=1` (`--replay-scorer`) to also fine-tune the candidate scorer on `ranking.jsonl.gz` (`institution_ranking`), and set `CALIBRATE_REVIEWER=1` (`--calibrate-reviewer`) to fit post-replay out-of-fold Platt calibration. When bootstrapping a fresh fast build from phase 3 and phase 4 outputs (`STEP=fit` with `STRICT_VERIFY_RELEASE=0`, `FAST_ROOT`, and `AUDIT`, supporting `MODE=unseen` or `MODE=full`), you can also raise the scorer's v3 token and alignment limits with `QUERY_TOKENS=96 RECORD_TOKENS=64 ALIGN_K=16` (see [phase 5](training-5-fast.md#bootstrap-and-v3-scorer-options)).

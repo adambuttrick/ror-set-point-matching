@@ -94,7 +94,7 @@ if [ "$MODE" = smoke ]; then
     head -n 60 "$U/validation.jsonl" > "$S/data/unseen_val.jsonl"
     head -n 60 "$DATASET_DIR/affiliations/validation.jsonl" > "$S/data/aff_val.jsonl"
 
-    run "$PY" -m ror_set_point.training.retriever.build --records "$TRAIN_RECORDS" \
+    run "$PY" -m ror_set_point.training.retriever.build --records "$TRAIN_RECORDS" --workers "$WORKERS" \
         --teacher "$S/data/teacher.jsonl" --labelled "$S/data/labelled.jsonl" \
         --held-out "$U/held_out_records.jsonl" --strict \
         --eval unseen_validation "$S/data/unseen_val.jsonl" \
@@ -108,7 +108,7 @@ if [ "$MODE" = smoke ]; then
         --k 64 --out "$S/synth_top64.jsonl.gz"
     run "$PY" -m ror_set_point.training.retriever.mine --synthetic "$S/data/synthetic.jsonl" \
         --records "$TRAIN_RECORDS" --search "$S/synth_top64.jsonl.gz" --out "$S/mined.jsonl.gz" -v
-    run "$PY" -m ror_set_point.training.retriever.build --records "$TRAIN_RECORDS" \
+    run "$PY" -m ror_set_point.training.retriever.build --records "$TRAIN_RECORDS" --workers "$WORKERS" \
         --teacher "$S/data/teacher.jsonl" --labelled "$S/data/labelled.jsonl" \
         --held-out "$U/held_out_records.jsonl" --strict \
         --eval unseen_validation "$S/data/unseen_val.jsonl" \
@@ -155,7 +155,7 @@ fi
 if [ ! -e "$OUT/retriever_first/summary.json" ]; then
     log "== retriever_first"
     rm -rf "$WORK/retriever_data_first" "$WORK/retriever_first"
-    run "$PY" -m ror_set_point.training.retriever.build --records "$TRAIN_RECORDS" \
+    run "$PY" -m ror_set_point.training.retriever.build --records "$TRAIN_RECORDS" --workers "$WORKERS" \
         --teacher "$DATASET_DIR/teacher_judgments/train.jsonl" --labelled "${LABELLED[@]}" \
         ${HELD_ARGS[@]+"${HELD_ARGS[@]}"} "${EVAL_ARGS[@]}" --exclude-texts "${TEST_SPLITS[@]}" \
         --out "$WORK/retriever_data_first" -v
@@ -186,7 +186,7 @@ fi
 if [ ! -e "$OUT/retriever/summary.json" ]; then
     log "== retriever"
     rm -rf "$WORK/retriever_data" "$WORK/retriever"
-    run "$PY" -m ror_set_point.training.retriever.build --records "$TRAIN_RECORDS" \
+    run "$PY" -m ror_set_point.training.retriever.build --records "$TRAIN_RECORDS" --workers "$WORKERS" \
         --teacher "$DATASET_DIR/teacher_judgments/train.jsonl" --labelled "${LABELLED[@]}" \
         ${HELD_ARGS[@]+"${HELD_ARGS[@]}"} "${EVAL_ARGS[@]}" --exclude-texts "${TEST_SPLITS[@]}" \
         --synthetic "$DATASET_DIR/synthetic_non_latin/train.jsonl" --synthetic-negatives "$OUT/mined.jsonl.gz" \
@@ -301,7 +301,7 @@ if [ "$EVAL_TESTS" = 1 ]; then
                 run "$PY" -m ror_set_point.inference.match run --input "$gold" --records "$TRAIN_RECORDS" \
                     --retriever "$OUT/retriever/model" --set-model "$OUT/set_model/model" \
                     --record-vectors "$VEC" --workers "$WORKERS" --out "$WORK/$name.jsonl"
-                cp "$WORK/$name.jsonl" "$pred"
+                cp "$WORK/$name.jsonl" "$pred.tmp" && mv "$pred.tmp" "$pred"
             fi
             extra=()
             if [ "$name" = affiliations_test ]; then extra+=(--group-field source); fi

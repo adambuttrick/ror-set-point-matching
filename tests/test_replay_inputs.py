@@ -105,3 +105,27 @@ def test_primary_training_draw_includes_order_and_masks(mined, monkeypatch):
     write_jsonl(str(file), rows)
     with pytest.raises(ValueError, match="artifact"):
         inputs.check_mix(mix, rows)
+
+
+def test_replay_inputs_imports_zero_torch():
+    import os
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=f"{repo / 'src'}:{repo / 'jobs'}")
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys, replay_inputs; assert 'torch' not in sys.modules"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_load_custom_release_without_hardcoded_sha_locks(mined, monkeypatch):
+    inputs, (folder, stage2, timing, held, audit) = mined
+    monkeypatch.setattr(inputs, "MANIFEST_SHA", "different")
+    monkeypatch.setattr(inputs, "STAGE2_SHA", "different")
+    monkeypatch.setattr(inputs, "HELD_SHA", "different")
+    monkeypatch.setattr(inputs, "TIMING_SHA", "different")
+    rows, hard = inputs.load(folder, stage2, timing, held, audit, verify_release=False)
+    assert hard == {0} and [r["k"] for r in rows] == [0, *range(5, 14)]

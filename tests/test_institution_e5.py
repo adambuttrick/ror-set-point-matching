@@ -78,3 +78,24 @@ def test_fits_fresh_e5_on_supplied_rows_only(job, records, tmp_path, monkeypatch
     assert stats["model_sha256"] == job.sha256(out / "model.safetensors")
     with pytest.raises(FileExistsError):
         job.fit_e5(rows, records, out, 1363)
+
+
+def test_retriever_build_labelled_negatives_uses_top_many_with_workers(monkeypatch):
+    from ror_set_point.inference import lexical
+    from ror_set_point.training.retriever import build as retriever_build
+
+    calls = []
+
+    class FakeLexical:
+        def __init__(self, records):
+            calls.append(("init", records))
+
+        def top_many(self, texts, k, workers=1):
+            calls.append(("top_many", texts, k, workers))
+            return [[f"hit-{i}"] for i in range(len(texts))]
+
+    monkeypatch.setattr(lexical, "LexicalIndex", FakeLexical)
+    args = SimpleNamespace(labelled_negatives=None, records="rec_dir", workers=4)
+    rows = [dict(id="1", text="Alpha"), dict(id="2", text="Beta")]
+    assert retriever_build.labelled_negatives(args, rows) == {"1": ["hit-0"], "2": ["hit-1"]}
+    assert calls == [("init", "rec_dir"), ("top_many", ["Alpha", "Beta"], 10, 4)]

@@ -31,6 +31,7 @@ def test_interactions(model, prompt):
     texts = ["", "A b c 東京", "a <pad> b", "東京 " * 20, "a"]
     pooled, slots, vectors, ids = encode_interactions(model, texts, prompt, 9, batch_size=2, token_limit=3)
     torch.testing.assert_close(pooled, encode(model, texts, prompt, 9, 2))
+    assert ids.dtype == torch.int32
     assert ids.tolist() == [[-1, -1, -1], [6, 7, 8], [6, 7, -1], [9, 9, 9], [6, -1, -1]]
     assert vectors.shape == (5, 3, 128)
     torch.testing.assert_close(vectors.norm(dim=-1), (ids >= 0).float())
@@ -47,6 +48,7 @@ def test_interactions(model, prompt):
 def test_empty_interactions(model):
     result = encode_interactions(model, [], "query", 9)
     assert [tuple(x.shape) for x in result] == [(0, 16), (0, 4, 16), (0, 48, 128), (0, 48)]
+    assert result[3].dtype == torch.int32
 
 
 def test_context_tokens_follow_content_after_length_sort(model):

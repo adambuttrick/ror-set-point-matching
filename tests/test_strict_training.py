@@ -9,7 +9,7 @@ import torch
 from safetensors.numpy import save_file
 
 from ror_set_point.common.io import sha256
-from ror_set_point.inference.interaction import Inputs
+from ror_set_point.inference.interaction_alignment import AlignedInputs
 
 
 @pytest.fixture
@@ -37,7 +37,7 @@ def test_filtered_teacher_rows_preserve_candidate_and_text_alignment(jobs, tmp_p
 
     def prepare(texts, saved):
         assert texts == ["keep", "last"]
-        return Inputs(saved[0], saved[1], saved[1])
+        return AlignedInputs(saved[0], saved[1], saved[1], saved[1], saved[1])
 
     table = SimpleNamespace(device="cpu", key={"weights": "w", "records": "r"}, prepare=prepare)
     texts, batch, y = interaction.teacher_rows(table, tmp_path, with_texts=True)
@@ -45,7 +45,7 @@ def test_filtered_teacher_rows_preserve_candidate_and_text_alignment(jobs, tmp_p
     np.testing.assert_allclose(y.numpy(), p[[0, 2]])
 
 
-def test_unseen_teacher_predictions_are_removed_from_gate_and_student(jobs, monkeypatch):
+def test_unseen_teacher_predictions_are_masked_from_gate_and_removed_from_student(jobs, monkeypatch):
     import interaction
     from strict_fit import check_stage
 
@@ -62,7 +62,8 @@ def test_unseen_teacher_predictions_are_removed_from_gate_and_student(jobs, monk
     with pytest.raises(ValueError, match="held-out positive"):
         check_stage(full, held)
     clean = interaction.labelled_rows(table, None, [], held_out={"held"})
-    assert clean[1][0, 0] == clean[2][0, 0] == 0
+    # Held-out OOF positive keeps human gold negative 0.0 in target while masking teachers to -1.0 so gate_data ignores it.
+    assert clean[1][0, 0] == 0 and clean[2][0, 0] == -1
     assert clean[1][0, 1] == full[1][0, 1]
     assert check_stage(clean, held)["held_out_positives"] == 0
     texts, _, targets = interaction.labelled_rows(table, None, [], held_out={"held"}, with_texts=True)
@@ -71,6 +72,18 @@ def test_unseen_teacher_predictions_are_removed_from_gate_and_student(jobs, monk
     human.update(c_raw=["held"])
     stage = interaction.labelled_rows(table, None, [], held_out={"held"})
     assert 0 < stage[2][0, 0] < .5 and stage[2][0, 1] == 1
+
+
+def test_check_stage_handles_negative_padding_when_last_record_is_held(jobs):
+    from strict_fit import check_stage
+
+    batch = SimpleNamespace(index=torch.tensor([[0, -1]]))
+    labels = torch.tensor([[0.0, 0.9]])
+    teacher = torch.tensor([[0.0, 0.9]])
+    reserved = torch.tensor([False])
+    # held[-1] is True, so unguarded held[batch.index] would read index -1 as held-out.
+    held = torch.tensor([False, True])
+    assert check_stage((batch, labels, teacher, reserved), held)["held_out_positives"] == 0
 
 
 def test_replay_verifies_both_checkpoints_and_audit(jobs, tmp_path, monkeypatch):
@@ -101,7 +114,7 @@ def test_replay_verifies_both_checkpoints_and_audit(jobs, tmp_path, monkeypatch)
         strict_prepare.check_fit(tmp_path, fit)
 
 
-def test_precomputed_labels_require_the_published_scores(jobs, tmp_path, monkeypatch):
+def test_precomputed_labels_require_the_published_scores_and_support_override(jobs, tmp_path, monkeypatch):
     import strict_prepare
 
     manifest, scores, checksums = [tmp_path / name for name in ("manifest.json", "0000.safetensors", "checksums.json")]
@@ -117,3 +130,8 @@ def test_precomputed_labels_require_the_published_scores(jobs, tmp_path, monkeyp
     checksums.write_text(json.dumps({scores.name: sha256(scores)}))
     with pytest.raises(ValueError, match="checksums"):
         strict_prepare.check_labels(tmp_path)
+    # Custom release mode still verifies shard hashes against checksums.json without v2.14 SHA locks.
+    strict_prepare.check_labels(tmp_path, expected_manifest_sha=None, expected_checksums_sha=None)
+    scores.write_text("tampered")
+    with pytest.raises(ValueError, match="0000"):
+        strict_prepare.check_labels(tmp_path, expected_manifest_sha=None, expected_checksums_sha=None)

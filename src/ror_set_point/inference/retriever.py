@@ -21,8 +21,8 @@ import time
 
 import torch
 
-from ror_set_point.common.io import read_jsonl, sha256, write_jsonl
-from ror_set_point.common.records import read_records, records_file
+from ror_set_point.common.io import content_sha256, read_jsonl, write_jsonl
+from ror_set_point.common.records import load_records, records_file
 
 
 def load_model(name_or_path, device):
@@ -54,18 +54,23 @@ def encode(model, texts, prompt_name, max_length, batch_size):
 
 class Retriever:
     def __init__(self, model, records_dir, device=None, batch_size=256, record_length=128, query_length=512,
-                 vectors_path=None):
+                 vectors_path=None, *, rows=None, records_sha=None, skip_encode=False):
         """model: a model name or folder, or a loaded SentenceTransformer. vectors_path: a file that keeps the
         record vectors between runs. It is written again when the model name, the weights, the records file or the
         record length are different."""
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.model = load_model(model, self.device) if isinstance(model, str) else model
         self.batch_size, self.query_length = batch_size, query_length
-        rows = list(read_records(records_dir))
+        rows = load_records(records_dir) if rows is None else rows
         self.ids = [r["ror_id"] for r in rows]
         self.index = {x: j for j, x in enumerate(self.ids)}
-        key = {"model": model if isinstance(model, str) else None, "weights": weights_sha256(self.model),
-               "records": sha256(records_file(records_dir)), "record_length": record_length}
+        self.weights_sha = weights_sha256(self.model)
+        self.records_sha = content_sha256(records_file(records_dir)) if records_sha is None else records_sha
+        if skip_encode:
+            self.vectors = None
+            return
+        key = {"model": model if isinstance(model, str) else None, "weights": self.weights_sha,
+               "records": self.records_sha, "record_length": record_length}
         saved = torch.load(vectors_path, map_location="cpu") if vectors_path and os.path.exists(vectors_path) else None
         if saved and saved["key"] == key:
             self.vectors = saved["vectors"].to(self.device)
@@ -77,24 +82,32 @@ class Retriever:
     def search(self, texts, k, positives=None, chunk=1024):
         """Yield (ids, scores, positive scores) for each text: the top k records by dot product. positives: one
         list of ROR ids for each text, or None."""
-        yield from self._search(texts, k, chunk, positives, ids_only=False)
+        yield from self._search(texts, k, chunk, positives, mode="full")
 
     def search_ids(self, texts, k, chunk=1024):
         """Yield the same ordered IDs as search, without copying scores to the CPU or rounding them."""
-        yield from self._search(texts, k, chunk, None, ids_only=True)
+        yield from self._search(texts, k, chunk, None, mode="ids")
 
-    def _search(self, texts, k, chunk, positives, ids_only):
+    def search_indices(self, texts, k, chunk=1024):
+        """Yield the same ordered record offsets into self.ids as search_ids."""
+        yield from self._search(texts, k, chunk, None, mode="indices")
+
+    def _search(self, texts, k, chunk, positives, mode):
         if not len(texts):
             return
+        k_eff = min(k, self.vectors.size(0))
         q = encode(self.model, texts, "query", self.query_length, self.batch_size)
         for s in range(0, len(texts), chunk):
             S = q[s:s + chunk] @ self.vectors.T
             # Keep the same dtype and k for both paths: a tie at the cut can change the candidate set.
-            v, i = S.float().topk(k, dim=1)
-            scores = None if ids_only else v.cpu().tolist()
+            v, i = S.float().topk(k_eff, dim=1)
+            scores = None if mode != "full" else v.cpu().tolist()
             for n, ii in enumerate(i.cpu().tolist()):
+                if mode == "indices":
+                    yield ii
+                    continue
                 ids = [self.ids[x] for x in ii]
-                if ids_only:
+                if mode == "ids":
                     yield ids
                     continue
                 pos = None
