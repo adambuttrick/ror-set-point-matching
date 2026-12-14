@@ -5,6 +5,7 @@ This document tells how to match affiliation strings to ROR records with the tra
 | Module | Content |
 |---|---|
 | `lexical.py` | Finds records whose names or acronyms occur in the string |
+| `lexical_gpu.py` | Runs bit-identical lexical candidate screening on CUDA or CPU tensors |
 | `retriever.py` | Finds records with the highest dot product. Use its command line to search or to build record vectors |
 | `set_model.py` | Estimates the probability of a match for each candidate |
 | `match.py` | The full matcher and the command line for both matchers |
@@ -51,7 +52,14 @@ Use `--fast` only with `run`. Omit `--retriever`, `--set-model` and `--record-ve
 
 ### Python example
 
-Fork the lexical worker pool before loading CUDA models, and keep one matcher and one worker pool for all input batches. Pass `fast_cache` to reuse the pre-projected record index across runs.
+Fork the lexical worker pool before loading CUDA models, and keep one matcher and one worker pool for all input batches. Pass `fast_cache` to reuse the pre-projected record index across runs. When you call `matcher.match` on CUDA without a worker pool and with `workers=1`, `FastMatcher` automatically uses `GpuLexicalScreener` (`73.6 MiB` VRAM, bit-identical to `LexicalIndex.top_indices`), which raised single-process 10,000-string throughput on an H200 from `846` to `1,810` strings per second (`2.14×`).
+
+| Environment variable | Default | Effect |
+|---|---|---|
+| `ROR_OVERLAP_STAGES` | `1` | Overlap Stage 1 scoring on a dedicated CUDA stream with Stage 2 shortlist review when matching more than `5,120` distinct strings. Set `0` to run stages serially |
+| `ROR_STAGE1_CHUNK` | auto | Stage 1 feature and scorer batch size (`4096` with at least `24 GiB` free CUDA memory, `2048` with at least `12 GiB`, `512` otherwise) |
+| `ROR_GPU_LEXICAL` | `auto` | Use `GpuLexicalScreener` on CUDA when no CPU worker pool is active. Set `1` to force GPU lexical screening or `0` to force CPU lexical screening |
+| `ROR_E5_PACKED` | `0` | Set `1` to encode E5 passages and queries with unpadded FlashAttention-2 (`18.5 s` vs `42.6 s` cold 143,284-record index build on H200; shifts `2` boundary exact hits on unseen validation relative to frozen padded fp16 checkpoints) |
 
 ```python
 from ror_set_point.common.records import load_records
@@ -181,11 +189,11 @@ Both matchers used the same strict retriever, one H200 and 21 lexical workers. E
 | [Validation job](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/blob/main/evaluation/validation-check.json) | 640 | 3,257 | 5.09× |
 | [Test job](https://huggingface.co/adambuttrick/ror-set-point-matching-fast/blob/main/evaluation/timing.json) | 623 | 3,139 | 5.03× |
 
-The times include lexical search, retrieval, scoring and JSON output in memory. They exclude startup, indexing and disk access. Both jobs measured warm throughput on 20,000 distinct stage-1 teacher strings against the serial baseline (`jobs/benchmark_match.py`), before we added pipelined integer-index matching and cross-chunk `--dedup-cache` optimizations.
+The times include lexical search, retrieval, scoring and JSON output in memory. They exclude startup, indexing and disk access. Both published jobs above measured warm throughput on 20,000 distinct stage-1 teacher strings against the serial baseline (`jobs/benchmark_match.py`). With the current integer-index pipeline, adaptive `4,096`-row Stage 1 chunking, and two-stream Stage 1 and Stage 2 overlap, repeating `jobs/institution_eval.sh` on one H200 measured `621` strings per second for `ror-set-point` and **`3,560` strings per second** (**5.73×**) for `ror-set-point-fast` while reproducing the exact frozen validation counts (`3,716` strings per second standalone at `--batch-tokens 65536` and `3,752` at `--batch-tokens 131072`; `3,690` standard and `4,080` diverse strings per second on a full-institution fast bundle).
 
 Those 20,000 stage-1 teacher strings are mostly single-institution, so most receive a 4-candidate shortlist. Workloads with higher multi-institution ambiguity route more strings to the 8-candidate shortlist, which lowers throughput relative to single-institution slices. Speed also depends on string length, hardware and how often input strings repeat. Use the [validation job](jobs.md#check-the-fast-matcher) to repeat the measurement without running the tests.
 
-`FastMatcher` streams record projections in chunks during startup without keeping unprojected layer-8 states in memory. On an NVIDIA H200, `torch.cuda.max_memory_allocated()` measures **3.91 GiB** resident (`5.05 GiB` cold startup peak, `5.18 GiB` peak at `--batch-tokens 65536`). With `--quantize-index`, resident GPU memory drops to **2.70 GiB** (`3.85 GiB` startup peak) while matching the frozen unseen-validation counts (`1,564` exact, `2,876` TP, `97` FP). The fast matcher therefore runs comfortably on 12 GB to 24 GB Ampere and newer GPUs such as L4 (verified on `l4x4`), A10G and RTX cards, as well as H200. Use `--fast-cache fast_index.safetensors` to write the 2.76 GiB pre-projected index (`1.56 GiB` quantized) to disk so warm runs load in `14.5 s` instead of `35.4 s`. On Hopper GPUs (SM90+), `--fp8` is available as an experimental flag, though default compiled `bf16` is both faster and slightly more accurate on 768-wide `mmBERT-base` (`3,387` vs `2,654` strings per second and `1,564` vs `1,562` exact hits on H200). The memory figures below apply only to the full matcher.
+`FastMatcher` streams record projections in chunks during startup without keeping unprojected layer-8 states in memory. On an NVIDIA H200, `torch.cuda.max_memory_allocated()` measures **3.91 GiB** resident, `5.05 GiB` cold startup peak, and `8.47 GiB` runtime peak at `--batch-tokens 65536` when two-stream overlap and `4,096`-row Stage 1 chunking are active, or `5.18 GiB` peak when `ROR_STAGE1_CHUNK=512`. With `--quantize-index`, resident GPU memory drops to **2.70 GiB** with a `3.85 GiB` startup peak while matching the frozen unseen-validation counts (`1,564` exact, `2,876` TP, `97` FP). The fast matcher therefore runs comfortably on 12 GB to 24 GB Ampere and newer GPUs such as L4, verified on `l4x4`, A10G and RTX cards, as well as H200. Use `--fast-cache fast_index.safetensors` to write the 2.76 GiB pre-projected index, or 1.56 GiB quantized, to disk so warm runs load in `13.3` to `14.5 s` instead of `35` to `43 s` (`18.5 s` cold when `ROR_E5_PACKED=1`). On Hopper GPUs, `--fp8` is available as an experimental flag, though default compiled `bf16` is both faster and slightly more accurate on 768-wide `mmBERT-base` (`3,387` vs `2,654` strings per second and `1,564` vs `1,562` exact hits on H200). The memory figures below apply only to the full matcher.
 
 ### Full matcher on CPU and GPU
 

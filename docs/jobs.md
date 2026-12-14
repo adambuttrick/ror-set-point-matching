@@ -143,7 +143,8 @@ The input can also be in a dataset repository. Mount it with `-v hf://datasets/<
 | `INPUT` | | JSON Lines (`.jsonl` or `.jsonl.gz`, fields `id` and `text`), or `.txt` with one string on each line |
 | `OUT` | | The answers. JSON Lines, not gzip |
 | `MODE` | `run` | `run`, `candidates` or `answer` ([inference.md](inference.md#match-in-two-steps)) |
-| `WORKERS` | The vCPUs for each GPU, minus 1 | Processes for the lexical index, for each GPU |
+| `WORKERS` | The vCPUs for each match process, minus 1 | Processes for the lexical index, per match process |
+| `PROCS_PER_GPU` | `1` | Match processes to run concurrently on each GPU via `jobs/shards.py --procs-per-gpu` |
 | `FAST` | | Path to a fast model folder such as `/fast` (use with `MODE=run` only) |
 | `FAST_CACHE` | `$WORK/fast_index.safetensors` on multi-GPU fast runs | Optional path for the pre-projected fast index cache |
 | `ALLOW_NEW_RECORDS` | `0` | Set `1` to pass `--allow-new-records` when `RECORDS` uses a newer ROR release than the fast bundle |
@@ -162,16 +163,18 @@ For example, if the job writes 14,000 rows before a timeout, increase `--timeout
 
 ### Several GPUs
 
-On a machine with several GPUs, `match.sh` uses `jobs/shards.py` to start one process per GPU.
+On a machine with several GPUs, or when `PROCS_PER_GPU` is greater than `1`, `match.sh` uses `jobs/shards.py` (`--gpus` and `--procs-per-gpu`) to start `GPUS * PROCS_PER_GPU` concurrent processes.
 
-1. The full matcher checks its retriever index once. In fast mode, `jobs/match.sh` builds the `--fast-cache` pre-projected record index once before starting the shards so each GPU loads the cached tensors instead of repeating E5 record encoding.
-2. By default (`PARTITION=hash`, `jobs/shards.py --partition hash`), the script streams the input in one pass and routes each row by `crc32(text) % --gpus`. Identical strings land on the same GPU shard and share its `--dedup-cache` (default `200000` distinct strings across chunks, `0` turns it off). It writes `OUT.parts/order.bin` so the join restores the original input row order. Set `PARTITION=contiguous` (or `--partition contiguous` on `jobs/shards.py`) to split consecutive rows instead (byte-balanced on line boundaries for uncompressed JSONL). A `.txt` input becomes JSON Lines rows with the line number as `id`, as match gives it.
-3. Each process runs on its own GPU (honoring any existing `CUDA_VISIBLE_DEVICES` list), with its shard as `--input` and `OUT.parts/part-i.jsonl` as `--out`, with `--resume`.
+1. The full matcher checks its retriever index once. In fast mode, `jobs/match.sh` builds the `--fast-cache` pre-projected record index once before starting the shards so each process loads the cached tensors instead of repeating E5 record encoding.
+2. By default (`PARTITION=hash`, `jobs/shards.py --partition hash`), the script streams the input in one pass and routes each row by `crc32(text) % total_parts`. Identical strings land on the same shard and share its `--dedup-cache` (default `200000` distinct strings across chunks, `0` turns it off). It writes `OUT.parts/order.bin` so the join restores the original input row order. Set `PARTITION=contiguous` (or `--partition contiguous` on `jobs/shards.py`) to split consecutive rows instead (byte-balanced on line boundaries for uncompressed JSONL). A `.txt` input becomes JSON Lines rows with the line number as `id`, as match gives it.
+3. Each process pins its target GPU from `CUDA_VISIBLE_DEVICES` (`part_idx // procs_per_gpu`), divides the cgroup vCPU budget and `RAYON_NUM_THREADS` across all concurrent processes, and writes `OUT.parts/part-i.jsonl` with `--resume`.
 4. When all parts finish, `jobs/shards.py` joins them into `OUT` in exact input order and removes `OUT.parts`.
 
-`OUT.parts/plan.json` records the input path, total rows, partition mode, and per-part row counts. When a job ends just after the join, the bucket can keep some files of `OUT.parts`. Parts with no plan are removed when a run starts, and `OUT.parts` is removed when `OUT` is complete.
+On high-memory GPUs such as H200, where each fast process holds `3.91 GiB` resident VRAM, setting `PROCS_PER_GPU=2` overlaps Python JSONL chunk I/O across two processes on the same GPU. On `100,000` distinct strings with `--dedup-cache 0`, `PROCS_PER_GPU=2` raised steady-state chunk throughput from `3,302` to `3,831` rows per second (`+16%`, `0` output differences across all `100,000` rows, while `PROCS_PER_GPU=3` plateaued at `3,831` rows per second where H200 compute saturates). Because starting and compiling a second process adds roughly `30` seconds of startup time (`97.2 s` vs `66.9 s` total wall time at `100,000` rows), keep `PROCS_PER_GPU=1` for smaller inputs and use `PROCS_PER_GPU=2` on multi-million-row H200 runs.
 
-If a process fails, the others continue. Resume with the same number of GPUs and the same `--partition` mode, including for a job that started on one GPU. To change the GPU count or partition mode, start a new job with a different output path.
+`OUT.parts/plan.json` records the input path, total rows, partition mode, `gpus`, `procs_per_gpu`, and per-part row counts. When a job ends just after the join, the bucket can keep some files of `OUT.parts`. Parts with no plan are removed when a run starts, and `OUT.parts` is removed when `OUT` is complete.
+
+If a process fails, the others continue. Resume with the same `--gpus`, `--procs-per-gpu`, and `--partition` settings. To change any of those settings, start a new job with a different output path.
 
 The full matcher processed 40,000 strings in 199 seconds on four NVIDIA L4 GPUs (`l4x4`), including loading. Scores can vary slightly [across GPUs](#compare-results-across-gpus).
 
